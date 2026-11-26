@@ -88,6 +88,7 @@ def _patch_metadata(monkeypatch, prefetch, metadata):
 
     fake_index = MagicMock()
     fake_index.get_target_air_date = AsyncMock(return_value=None)
+    fake_index.has_season_data = AsyncMock(return_value=False)
     monkeypatch.setattr(prefetch, "EpisodeIndexService", lambda session: fake_index)
 
 
@@ -322,6 +323,7 @@ async def test_warm_next_episode_returns_early_when_no_next_episode(monkeypatch)
 
     fake_index = MagicMock()
     fake_index.get_target_air_date = AsyncMock(return_value=None)
+    fake_index.has_season_data = AsyncMock(return_value=False)
     monkeypatch.setattr(prefetch, "EpisodeIndexService", lambda session: fake_index)
 
     # If the early-return breaks, this would be constructed -> blow up the test.
@@ -346,3 +348,99 @@ async def test_warm_next_episode_returns_early_when_no_next_episode(monkeypatch)
 
     fake_scraper.fetch_metadata_and_aliases.assert_awaited_once()
     fake_index.get_target_air_date.assert_awaited_once()
+
+
+def _finale_kwargs():
+    return dict(
+        session=MagicMock(),
+        config={"removeTrash": False},
+        media_only_id="tt0386676",
+        next_media_id="tt0386676:3:13",
+        season=3,
+        next_episode=13,
+        debrid_entries=[{"service": "torbox", "apiKey": "k"}],
+        debrid_service="torbox",
+        debrid_api_key="k",
+        ip="",
+        played_hash="abc",
+    )
+
+
+def _boom_torrent_manager(*a, **k):
+    raise AssertionError("TorrentManager must not be built after a season finale")
+
+
+@pytest.mark.asyncio
+async def test_warm_skips_after_season_finale_when_metadata_echoes_episode(
+    monkeypatch,
+):
+    """Real metadata never returns episode=None: normalize_metadata echoes the
+    requested episode. After a finale the episode index knows the season (it has
+    rows) but has no air date for N+1, so prefetch must stop."""
+    import comet.services.prefetch as prefetch
+
+    fake_scraper = MagicMock()
+    fake_scraper.fetch_metadata_and_aliases = AsyncMock(
+        return_value=(
+            {
+                "title": "Show",
+                "year": 2020,
+                "year_end": None,
+                "season": 3,
+                "episode": 13,
+            },
+            {},
+        )
+    )
+    monkeypatch.setattr(prefetch, "MetadataScraper", lambda session: fake_scraper)
+
+    fake_index = MagicMock()
+    fake_index.get_target_air_date = AsyncMock(return_value=None)
+    fake_index.has_season_data = AsyncMock(return_value=True)
+    monkeypatch.setattr(prefetch, "EpisodeIndexService", lambda session: fake_index)
+    monkeypatch.setattr(prefetch, "TorrentManager", _boom_torrent_manager)
+
+    await prefetch._warm_next_episode(**_finale_kwargs())
+
+    fake_index.has_season_data.assert_awaited_once_with("tt0386676", 3)
+
+
+@pytest.mark.asyncio
+async def test_warm_proceeds_when_index_has_no_season_data(monkeypatch):
+    """No air date and no index data for the season means we cannot tell that
+    the episode is missing (obscure show, Cinemeta/TMDB gap): keep warming."""
+    import comet.services.prefetch as prefetch
+
+    _patch_metadata(monkeypatch, prefetch, _next_episode_metadata())
+    built = []
+
+    def _tm(*a, **k):
+        built.append(True)
+        raise RuntimeError("stop after construction")
+
+    monkeypatch.setattr(prefetch, "TorrentManager", _tm)
+
+    with pytest.raises(RuntimeError, match="stop after construction"):
+        await prefetch._warm_next_episode(**_warm_kwargs())
+
+    assert built == [True]
+
+
+@pytest.mark.asyncio
+async def test_warm_proceeds_when_next_episode_has_air_date(monkeypatch):
+    import comet.services.prefetch as prefetch
+
+    _patch_metadata(monkeypatch, prefetch, _next_episode_metadata())
+    prefetch.EpisodeIndexService(None).get_target_air_date.return_value = "2026-01-01"
+    built = []
+
+    def _tm(*a, **k):
+        built.append(True)
+        raise RuntimeError("stop after construction")
+
+    monkeypatch.setattr(prefetch, "TorrentManager", _tm)
+
+    with pytest.raises(RuntimeError, match="stop after construction"):
+        await prefetch._warm_next_episode(**_warm_kwargs())
+
+    assert built == [True]

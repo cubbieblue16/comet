@@ -21,6 +21,14 @@ _TARGET_EPISODE_AIR_DATE_QUERY = """
       )
 """
 
+_SEASON_HAS_EPISODES_QUERY = """
+    SELECT 1
+    FROM series_episode_index
+    WHERE series_id = :series_id
+      AND season = CAST(:season AS INTEGER)
+    LIMIT 1
+"""
+
 _SERIES_INDEX_LAST_REFRESH_QUERY = """
     SELECT refreshed_at
     FROM series_episode_index_refresh
@@ -96,6 +104,19 @@ class EpisodeIndexService:
         if row is None:
             return None
         return row["air_date"]
+
+    async def has_season_data(self, series_id: str, season: int) -> bool:
+        """True if the local index holds any dated episode for this season.
+
+        Database-only (no network). Callers use it after get_target_air_date()
+        has had its chance to refresh the index, to tell "this episode does not
+        exist" (season known, episode absent) from "we have no data".
+        """
+        row = await database.fetch_one(
+            _SEASON_HAS_EPISODES_QUERY,
+            {"series_id": series_id, "season": season},
+        )
+        return row is not None
 
     async def _is_series_index_fresh(
         self, series_id: str, min_timestamp: float

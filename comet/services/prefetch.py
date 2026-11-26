@@ -236,7 +236,17 @@ async def _warm_next_episode(
         episode_index.get_target_air_date(media_only_id, season, next_episode),
     )
     # No metadata -> next episode doesn't exist (end of season). Nothing to warm.
-    if metadata is None or metadata.get("episode") is None:
+    # normalize_metadata echoes the requested episode, so the metadata alone never
+    # signals a finale; the episode index does: the season has indexed episodes but
+    # none with an air date for N+1 (database lookup, no extra network request).
+    if (
+        metadata is None
+        or metadata.get("episode") is None
+        or (
+            target_air_date is None
+            and await episode_index.has_season_data(media_only_id, season)
+        )
+    ):
         logger.log(
             "SCRAPER", f"⏭️  Prefetch: no next episode for {next_media_id}, skipping"
         )
