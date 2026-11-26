@@ -61,7 +61,7 @@ class AnimeToshoScraper(BaseScraper):
     async def scrape_page(self, query, offset, limit):
         try:
             async with self.session.get(
-                f"https://feed.animetosho.org/api?t=search&q={query}&offset={offset}&limit={limit}"
+                f"https://feed.animetosho.net/api?t=search&q={query}&offset={offset}&limit={limit}"
             ) as response:
                 if response.status != 200:
                     logger.warning(
