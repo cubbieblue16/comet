@@ -1,9 +1,13 @@
+import asyncio
 import time
+from collections.abc import Coroutine
+from typing import Any
 
 from comet.core.database import (build_distinct_from_predicate,
                                  build_json_list_membership_predicate,
                                  build_scope_lookup_params, build_scope_params,
                                  build_upsert_assignments, encode_json_param)
+from comet.core.logger import logger
 from comet.core.models import database, settings
 from comet.utils.parsing import default_dump
 
@@ -112,6 +116,66 @@ CACHE_AVAILABILITY_QUERY = f"""
     ON CONFLICT (debrid_service, info_hash, season_norm, episode_norm)
     {CONDITIONAL_UPDATE_SQL}
 """
+
+
+# Strong refs to fire-and-forget cache writes. asyncio keeps only a weak
+# reference to a bare create_task() result, so an unreferenced write can be
+# garbage-collected mid-flight, its exception is never retrieved, and it is
+# lost at shutdown. Tasks stay here until done; shutdown_cache_writes() drains
+# them.
+_cache_write_tasks: set[asyncio.Task] = set()
+CACHE_WRITE_SHUTDOWN_TIMEOUT = 10.0
+
+
+def _handle_cache_write_done(task: asyncio.Task) -> None:
+    _cache_write_tasks.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.warning(f"Background cache write {task.get_name()} failed: {error!r}")
+
+
+def schedule_background_write(
+    coro: Coroutine[Any, Any, Any], *, name: str
+) -> asyncio.Task:
+    """Run a fire-and-forget write as an owned task (see _cache_write_tasks)."""
+    task = asyncio.create_task(coro, name=name)
+    _cache_write_tasks.add(task)
+    task.add_done_callback(_handle_cache_write_done)
+    return task
+
+
+def schedule_cache_availability(
+    debrid_service: str, availability: list, **kwargs
+) -> asyncio.Task:
+    """Schedule cache_availability() as an owned background task.
+
+    Accepts the same arguments as cache_availability (including the
+    negative-verdict keywords queried_info_hashes, season and episode).
+    """
+    return schedule_background_write(
+        cache_availability(debrid_service, availability, **kwargs),
+        name=f"debrid-cache:{debrid_service}",
+    )
+
+
+async def shutdown_cache_writes(timeout: float | None = None) -> None:
+    """Wait for outstanding background writes, then cancel stragglers."""
+    if not _cache_write_tasks:
+        return
+    if timeout is None:
+        timeout = CACHE_WRITE_SHUTDOWN_TIMEOUT
+    pending = tuple(_cache_write_tasks)
+    _, still_pending = await asyncio.wait(pending, timeout=timeout)
+    if still_pending:
+        logger.warning(
+            f"Cancelling {len(still_pending)} background cache write(s) "
+            f"still running after {timeout}s"
+        )
+        for task in still_pending:
+            task.cancel()
+        await asyncio.gather(*still_pending, return_exceptions=True)
 
 
 async def cache_availability(

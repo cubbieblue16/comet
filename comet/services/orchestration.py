@@ -9,6 +9,7 @@ from comet.core.logger import logger
 from comet.core.models import CometSettingsModel, database, settings
 from comet.scrapers.manager import scraper_manager
 from comet.scrapers.models import ScrapeRequest
+from comet.services.debrid_cache import schedule_background_write
 from comet.services.filtering import filter_worker
 from comet.services.identity import IdentityGate
 from comet.services.ranking import rank_worker
@@ -140,7 +141,7 @@ class TorrentManager:
         async for scraper_name, results in scraper_manager.scrape_all(request):
             await self.filter_manager(scraper_name, results)
 
-        asyncio.create_task(self.cache_torrents())
+        schedule_background_write(self.cache_torrents(), name="cache-torrents")
 
         for torrent in self.ready_to_cache:
             # Permissive mode: never reject unknown episode files

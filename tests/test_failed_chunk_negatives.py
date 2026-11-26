@@ -11,6 +11,7 @@ import asyncio
 import pytest
 
 import comet.services.debrid as debrid_module
+import comet.services.debrid_cache as debrid_cache_module
 from comet.debrid.stremthru import split_answered_chunks
 from comet.services.debrid import DebridService
 
@@ -75,7 +76,9 @@ async def test_failed_chunk_hashes_not_written_as_negatives(monkeypatch):
         captured["queried"] = queried_info_hashes
 
     monkeypatch.setattr(debrid_module, "retrieve_debrid_availability", fake_retrieve)
-    monkeypatch.setattr(debrid_module, "cache_availability", fake_cache_availability)
+    monkeypatch.setattr(
+        debrid_cache_module, "cache_availability", fake_cache_availability
+    )
 
     service = DebridService("realdebrid", "key", "1.2.3.4")
     cached = await service.get_and_cache_availability(
@@ -109,7 +112,9 @@ async def test_all_chunks_failed_writes_no_negatives(monkeypatch):
         captured["queried"] = queried_info_hashes
 
     monkeypatch.setattr(debrid_module, "retrieve_debrid_availability", fake_retrieve)
-    monkeypatch.setattr(debrid_module, "cache_availability", fake_cache_availability)
+    monkeypatch.setattr(
+        debrid_cache_module, "cache_availability", fake_cache_availability
+    )
 
     service = DebridService("torbox", "key", "1.2.3.4")
     cached = await service.get_and_cache_availability(
