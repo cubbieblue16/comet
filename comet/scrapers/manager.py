@@ -3,10 +3,11 @@ import importlib
 import inspect
 import os
 import pkgutil
-from typing import Dict
+from typing import Dict, Optional
 
 from comet.core.logger import logger
 from comet.core.models import settings
+from comet.core.scrape_timeouts import normalize_scraper_name
 from comet.scrapers.base import BaseScraper
 from comet.scrapers.models import ScrapeRequest
 from comet.services.anime import anime_mapper
@@ -27,6 +28,7 @@ class ScraperManager:
     def __init__(self):
         self.scrapers: Dict[str, BaseScraper] = {}
         self.discover_scrapers()
+        self._validate_timeout_overrides()
 
     def discover_scrapers(self):
         """
@@ -50,13 +52,59 @@ class ScraperManager:
                 ):
                     self.scrapers[obj.__name__] = obj
 
+    def _validate_timeout_overrides(self) -> None:
+        available = {normalize_scraper_name(name) for name in self.scrapers}
+        configured = {
+            selector.partition(":")[0]
+            for selector in settings.SCRAPER_TIMEOUT_OVERRIDES
+        }
+        unknown = sorted(configured - available)
+        if unknown:
+            raise ValueError(
+                "SCRAPER_TIMEOUT_OVERRIDES contains unknown scrapers: "
+                + ", ".join(unknown)
+            )
+
+    @staticmethod
+    def _resolve_timeout(scraper_name: str, context: str) -> Optional[float]:
+        """Return the override in seconds for this scraper, or None for no cap.
+
+        Lookup order: "<scraper>:<context>", then "<scraper>". With the map
+        empty (the default) this always returns None.
+        """
+        overrides = settings.SCRAPER_TIMEOUT_OVERRIDES
+        if not overrides:
+            return None
+        normalized_name = normalize_scraper_name(scraper_name)
+        context_selector = f"{normalized_name}:{str(context).casefold()}"
+        if context_selector in overrides:
+            return overrides[context_selector]
+        return overrides.get(normalized_name)
+
     async def _scrape_wrapper(
-        self, name: str, scraper: BaseScraper, request: ScrapeRequest
+        self,
+        name: str,
+        scraper: BaseScraper,
+        request: ScrapeRequest,
+        timeout: Optional[float] = None,
     ):
+        deadline = None
         try:
-            return name, await scraper.scrape(request)
+            if timeout is None:
+                return name, await scraper.scrape(request)
+            async with asyncio.timeout(timeout) as deadline:
+                return name, await scraper.scrape(request)
         except Exception as e:
-            logger.warning(f"Scraper {name} failed: {e}")  # todo: better error handling
+            if deadline is not None and deadline.expired():
+                logger.warning(
+                    f"Scraper {name} timed out after {timeout:g}s "
+                    f"(SCRAPER_TIMEOUT_OVERRIDES, context={request.context}); "
+                    "its results are skipped"
+                )
+            else:
+                logger.warning(
+                    f"Scraper {name} failed: {e}"
+                )  # todo: better error handling
             return name, []
 
     @staticmethod
@@ -93,6 +141,8 @@ class ScraperManager:
                 if not is_anime_content:
                     continue
 
+            scrape_timeout = self._resolve_timeout(scraper_name_clean, request.context)
+
             # Get client wrapper
             client = network_manager.get_client(
                 scraper_name=scraper_name_clean, impersonate=scraper_class.impersonate
@@ -115,6 +165,7 @@ class ScraperManager:
                                 f"{scraper_name_clean} #{active_instance_count}",
                                 scraper,
                                 request,
+                                scrape_timeout,
                             )
                         )
 
@@ -135,6 +186,7 @@ class ScraperManager:
                                 f"{scraper_name_clean} #{active_instance_count}",
                                 scraper,
                                 request,
+                                scrape_timeout,
                             )
                         )
 
@@ -160,12 +212,15 @@ class ScraperManager:
                                 f"{scraper_name_clean} #{active_instance_count}",
                                 scraper,
                                 request,
+                                scrape_timeout,
                             )
                         )
                 else:
                     scraper = scraper_class(self, client)
                     tasks.append(
-                        self._scrape_wrapper(scraper_name_clean, scraper, request)
+                        self._scrape_wrapper(
+                            scraper_name_clean, scraper, request, scrape_timeout
+                        )
                     )
 
         for future in asyncio.as_completed(tasks):

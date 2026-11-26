@@ -4,7 +4,7 @@ import secrets
 import string
 import time
 from collections.abc import Awaitable, Callable
-from typing import List, Optional, Union
+from typing import Dict, List, Optional, Union
 
 import RTN
 from databases import Database
@@ -19,6 +19,7 @@ from RTN.models import (AudioRankModel, CustomRank, CustomRanksConfig,
 
 from comet.core.db_router import ReplicaAwareDatabase
 from comet.core.logger import logger
+from comet.core.scrape_timeouts import normalize_scraper_timeout_overrides
 
 _comet_fk_enabled = False
 _SQLITE_BUSY_TIMEOUT_MS = 30000
@@ -109,6 +110,9 @@ class AppSettings(BaseSettings):
     SCRAPE_WAIT_TIMEOUT: Optional[int] = (
         30  # Max time to wait for other instance to complete
     )
+    # Per-scraper cap in seconds, JSON object. Keys: "<scraper>" or
+    # "<scraper>:live" / "<scraper>:background" (context key wins). Empty = no cap.
+    SCRAPER_TIMEOUT_OVERRIDES: Dict[str, float] = Field(default_factory=dict)
     INDEXER_MANAGER_TYPE: Optional[str] = None
     INDEXER_MANAGER_URL: Optional[str] = "http://127.0.0.1:9117"
     INDEXER_MANAGER_API_KEY: Optional[str] = None
@@ -400,6 +404,10 @@ class AppSettings(BaseSettings):
             return None
 
         return normalized
+
+    @field_validator("SCRAPER_TIMEOUT_OVERRIDES", mode="before")
+    def validate_scraper_timeout_overrides(cls, v):
+        return normalize_scraper_timeout_overrides(v)
 
     @field_validator("INDEXER_MANAGER_TYPE")
     def set_indexer_manager_type(cls, v, values):

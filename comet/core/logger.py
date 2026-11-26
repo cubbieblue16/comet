@@ -397,6 +397,11 @@ def log_startup_info(settings):
     logger.log("COMET", f"Catalog Timeout: {settings.CATALOG_TIMEOUT}s")
     logger.log("COMET", f"Scrape Lock TTL: {settings.SCRAPE_LOCK_TTL}s")
     logger.log("COMET", f"Scrape Wait Timeout: {settings.SCRAPE_WAIT_TIMEOUT}s")
+    if settings.SCRAPER_TIMEOUT_OVERRIDES:
+        logger.log(
+            "COMET",
+            f"Scraper Timeout Overrides: {settings.SCRAPER_TIMEOUT_OVERRIDES}",
+        )
     logger.log("COMET", f"Download Torrent Files: {settings.DOWNLOAD_TORRENT_FILES}")
 
     comet_url = (
