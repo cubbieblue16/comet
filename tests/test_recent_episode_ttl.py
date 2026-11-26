@@ -4,13 +4,32 @@ RECENT_EPISODE_TORRENT_CACHE_TTL so a thin pre-air/air-minute scrape can't
 freeze the live cache over release night. A recent episode whose cache is
 stale and too thin escalates to a foreground scrape (THIN_RECENT)."""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
 
 from comet.core.models import settings
+from comet.services import cache_state
 from comet.services.cache_state import (CacheState, CacheStateManager,
                                         is_recent_episode)
 
 TODAY = date(2026, 9, 3)
+
+
+class _FrozenDateTime(datetime):
+    """datetime whose now() is pinned to TODAY, so is_recent_episode() calls
+    that rely on the default clock are deterministic."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime(
+            TODAY.year, TODAY.month, TODAY.day, 12, 0, tzinfo=tz or timezone.utc
+        )
+
+
+@pytest.fixture(autouse=True)
+def _frozen_clock(monkeypatch):
+    monkeypatch.setattr(cache_state, "datetime", _FrozenDateTime)
 
 
 def _iso(delta_days: int) -> str:
