@@ -222,11 +222,26 @@ class StremThru:
         # Cache only the positive verdict; auth failures above re-check every time.
         _PREMIUM_CACHE[cache_key] = time.time() + settings.STREMTHRU_PREMIUM_CACHE_TTL
 
-    async def get_instant(self, magnets: list):
+    async def get_instant(self, magnets: list, timings: dict | None = None):
+        # `timings` is a per-call holder for diagnostics only; it never
+        # changes the return value.
+        t0 = time.perf_counter()
         try:
             url = f"{self.base_url}/magnets/check?magnet={','.join(magnets)}&client_ip={self.client_ip}&sid={self.sid}"
             magnet = await self.session.get(url, headers=self._headers())
-            return await magnet.json()
+            t1 = time.perf_counter()
+            # read() caches the body on the response; json() below then
+            # decodes that same cached body exactly as before.
+            body = await magnet.read()
+            t2 = time.perf_counter()
+            result = await magnet.json()
+            if timings is not None:
+                t3 = time.perf_counter()
+                timings["http"] = max(timings.get("http", 0.0), t1 - t0)
+                timings["body"] = max(timings.get("body", 0.0), t2 - t1)
+                timings["json"] = max(timings.get("json", 0.0), t3 - t2)
+                timings["bytes"] = timings.get("bytes", 0) + len(body)
+            return result
         except Exception as e:
             logger.warning(
                 f"Exception while checking hash instant availability on {self.store_name}: {e}"
@@ -255,7 +270,9 @@ class StremThru:
         sources_map: dict,
         target_air_date: str | None = None,
     ):
+        t_start = time.perf_counter()
         await self.check_premium()
+        t_premium = time.perf_counter() - t_start
 
         chunk_size = 500
         chunks = [
@@ -263,11 +280,14 @@ class StremThru:
             for i in range(0, len(torrent_hashes), chunk_size)
         ]
 
+        http_timings: dict = {}
         tasks = []
         for chunk in chunks:
-            tasks.append(self.get_instant(chunk))
+            tasks.append(self.get_instant(chunk, http_timings))
 
+        t_request_start = time.perf_counter()
         responses = await asyncio.gather(*tasks)
+        t_request = time.perf_counter() - t_request_start
 
         availability, unanswered_hashes = split_answered_chunks(chunks, responses)
         if unanswered_hashes:
@@ -293,11 +313,13 @@ class StremThru:
         )
 
         filenames_to_parse = []
+        files_total = 0
         if not is_offcloud:
             for result in availability:
                 for torrent in result:
                     if torrent["status"] != "cached":
                         continue
+                    files_total += len(torrent["files"])
                     for file in torrent["files"]:
                         filename = file["name"].split("/")[-1]
                         if not is_video(filename) or "sample" in filename.lower():
@@ -305,15 +327,20 @@ class StremThru:
                         filenames_to_parse.append(filename)
 
         parsed_iter = iter([])
+        t_parse = 0.0
         if filenames_to_parse:
             loop = asyncio.get_running_loop()
+            t_parse_start = time.perf_counter()
             parsed_results = await loop.run_in_executor(
                 get_executor(), batch_parse, filenames_to_parse
             )
+            t_parse = time.perf_counter() - t_parse_start
             parsed_iter = iter(parsed_results)
 
         files = []
         cached_count = 0
+        t_queue = 0.0
+        t_match_start = time.perf_counter()
         for result in availability:
             for torrent in result:
                 if torrent["status"] != "cached":
@@ -392,13 +419,30 @@ class StremThru:
                         }
 
                         files.append(file_info)
+                        t_queue_start = time.perf_counter()
                         await torrent_update_queue.add_torrent_info(
                             file_info, self.media_only_id
                         )
+                        t_queue += time.perf_counter() - t_queue_start
+
+        t_match = time.perf_counter() - t_match_start
 
         logger.log(
             "SCRAPER",
             f"{self.store_name}: Found {cached_count} cached torrents with {len(files)} valid files",
+        )
+        logger.log(
+            "SCRAPER",
+            f"{self.store_name}: Availability timing sid={self.sid} "
+            f"hashes={len(torrent_hashes)} chunks={len(chunks)} "
+            f"premium={t_premium:.2f}s request={t_request:.2f}s "
+            f"http={http_timings.get('http', 0.0):.2f}s "
+            f"body={http_timings.get('body', 0.0):.2f}s "
+            f"json={http_timings.get('json', 0.0):.2f}s "
+            f"bytes={http_timings.get('bytes', 0)} cached={cached_count} "
+            f"files_total={files_total} videos={len(filenames_to_parse)} "
+            f"parse={t_parse:.2f}s match={t_match:.2f}s queue={t_queue:.2f}s "
+            f"total={time.perf_counter() - t_start:.2f}s",
         )
         return files, unanswered_hashes
 
