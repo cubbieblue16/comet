@@ -13,6 +13,7 @@ import asyncio
 import re
 import time
 from collections import Counter, OrderedDict
+from contextvars import ContextVar
 from urllib.parse import quote
 
 import aiohttp
@@ -32,11 +33,31 @@ _HEAD_END = re.compile(
 )
 _COUNTRY = {"us"}  # the catalog default; UK/AU/... editions are other series
 
-MAX_LOOKUPS = 30
+MAX_LOOKUPS = 30  # old fixed cap; the live default is settings.IDENTITY_GATE_MAX_LOOKUPS
 CONCURRENCY = 8
 LOOKUP_TIMEOUT = 2.5
 BUDGET = 4.0
 MAX_TITLE_LEN = 120
+# File names have their own meter: the worst case a request can wait on the
+# file gate is FILE_BUDGET seconds (the torrent gate's 4 s is unchanged).
+FILE_MAX_LOOKUPS = 20
+FILE_BUDGET = 2.0
+MAX_HEAD_WORDS = 8
+_STOPWORDS = {"the", "a", "an", "of", "and", "in", "on", "to", "for"}
+
+# Extras that are not the episode: kept tight so a real episode title is not hit.
+_EXTRAS = re.compile(
+    r"(?<![a-z0-9])(?:deleted[ ._-]*scenes?|featurettes?|behind[ ._-]*the[ ._-]*scenes?"
+    r"|gag[ ._-]*reels?|bloopers?)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+# The gate of the request being served. Set by TorrentManager so the debrid
+# layer (which has no reference to it) can gate file names. Tasks started
+# afterwards (gather, background work) inherit it through context copying.
+current_gate: "ContextVar[IdentityGate | None]" = ContextVar(
+    "identity_gate", default=None
+)
 
 _POSITIVE_TTL = 30 * 86400
 _NEGATIVE_TTL = 7 * 86400
@@ -82,6 +103,16 @@ def _release_head(title) -> list[str]:
     if len(words) > 1 and words[-1] in _COUNTRY:
         heads.append(" ".join(words[:-1]))
     return heads
+
+
+def is_extra_file(name) -> bool:
+    """True for a deleted scene / featurette / behind the scenes / gag reel /
+    blooper file. Never the episode."""
+    return isinstance(name, str) and _EXTRAS.search(name) is not None
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in scrub(text or "").split() if w not in _STOPWORDS}
 
 
 def _log_rejection(msg: str):
@@ -147,21 +178,30 @@ class IdentityGate:
         media_type: str,
         is_kitsu: bool = False,
         *,
-        max_lookups: int = MAX_LOOKUPS,
+        max_lookups: int | None = None,
         concurrency: int = CONCURRENCY,
         lookup_timeout: float = LOOKUP_TIMEOUT,
         budget: float = BUDGET,
+        file_max_lookups: int = FILE_MAX_LOOKUPS,
+        file_budget: float = FILE_BUDGET,
     ):
         self.title = title
         self.media_id = media_id
         self.media_type = media_type
         self.is_kitsu = is_kitsu
+        if max_lookups is None:
+            configured = getattr(settings, "IDENTITY_GATE_MAX_LOOKUPS", None)
+            max_lookups = configured if isinstance(configured, int) and configured > 0 else MAX_LOOKUPS
         self.max_lookups = max_lookups
         self.concurrency = concurrency
         self.lookup_timeout = lookup_timeout
         self.budget = budget
+        self.file_max_lookups = file_max_lookups
+        self.file_budget = file_budget
         self.lookups = 0
         self.spent = 0.0
+        self.file_lookups = 0
+        self.file_spent = 0.0
         self.lookup_failures = 0
         self._failure_logged = False
         self.expected = {scrub(title or "")}
@@ -173,6 +213,9 @@ class IdentityGate:
                             self.expected.add(scrub(name))
         self.expected.discard("")
         self.expected_loose = {_canon(k) for k in self.expected}
+        self.expected_words = set()
+        for key in self.expected:
+            self.expected_words |= _words(key)
 
     @property
     def enabled(self) -> bool:
@@ -220,33 +263,72 @@ class IdentityGate:
         if not items or not self.enabled:
             return items
         try:
-            return await self._filter(items)
+            return await self._filter(items, files=False)
         except Exception as exc:
             logger.warning(f"Identity gate failed open: {exc!r}")
             return items
 
-    async def _filter(self, items):
+    async def filter_files(self, items):
+        """Gate debrid file names ({"title": file name, "parsed": ParsedData}).
+
+        Only the head of the file name (before season/episode/year) is looked
+        up, and only when it shares a word with the requested show; a name
+        with no title of its own ("S01E01.mkv") passes on its pack's verdict.
+        Own meter: at most FILE_BUDGET seconds and FILE_MAX_LOOKUPS lookups."""
+        items = list(items)
+        if not items or not self.enabled or not settings.IDENTITY_GATE_FILES:
+            return items
+        try:
+            return await self._filter(items, files=True)
+        except Exception as exc:
+            logger.warning(f"Identity gate (files) failed open: {exc!r}")
+            return items
+
+    def _head_challenge(self, head: str):
+        words = head.split()
+        if not words or len(words) > MAX_HEAD_WORDS:
+            return None
+        if not (set(words) - _STOPWORDS) & self.expected_words:
+            return None
+        return head, head
+
+    def _item_key(self, item, files: bool):
+        """(key, text to look up) for an item the gate must identify, or None
+        when the item is kept without a lookup."""
+        heads = _release_head(item.get("title"))
+        head_other = bool(heads) and not any(
+            _canon(head) in self.expected_loose for head in heads
+        )
+        if files:
+            return self._head_challenge(heads[0]) if head_other else None
+        parsed_title = getattr(item.get("parsed"), "parsed_title", None)
+        if not isinstance(parsed_title, str):
+            return None
+        key = scrub(parsed_title)
+        if not key:
+            return None
+        if key in self.expected or _canon(key) in self.expected_loose:
+            # parsed title is the show but the release name leads with a
+            # near-name ("Talking Bad S01E01" stored with parsed "Breaking Bad")
+            if head_other and settings.IDENTITY_GATE_TITLE_HEAD:
+                return self._head_challenge(heads[0])
+            return None
+        # the release name itself leads with the requested title and the
+        # parser picked an episode title ("The Office (US) - S06E03 - The Promotion")
+        if heads and not head_other:
+            return None
+        return key, parsed_title
+
+    async def _filter(self, items, files: bool = False):
+        keys: list[tuple[str, str] | None] = [self._item_key(i, files) for i in items]
         groups: dict[str, list] = {}
         raw: dict[str, str] = {}
-        for item in items:
-            parsed_title = getattr(item.get("parsed"), "parsed_title", None)
-            if not isinstance(parsed_title, str):
+        for item, entry in zip(items, keys):
+            if entry is None:
                 continue
-            key = scrub(parsed_title)
-            if not key or key in self.expected:
-                continue
-            # "Mentalist" for "The Mentalist": article-insensitive equality
-            if _canon(key) in self.expected_loose:
-                continue
-            # the release name itself leads with the requested title and the
-            # parser picked an episode title ("The Office (US) - S06E03 - The Promotion")
-            if any(
-                _canon(head) in self.expected_loose
-                for head in _release_head(item.get("title"))
-            ):
-                continue
+            key, text = entry
             groups.setdefault(key, []).append(item)
-            raw.setdefault(key, parsed_title)
+            raw.setdefault(key, text)
         if not groups:
             return items
 
@@ -259,31 +341,69 @@ class IdentityGate:
             elif len(raw[key]) <= MAX_TITLE_LEN:
                 pending.append(key)
 
-        remaining_lookups = self.max_lookups - self.lookups
-        remaining_time = self.budget - self.spent
-        if pending and remaining_lookups > 0 and remaining_time > 0:
-            pending.sort(key=lambda k: len(groups[k]), reverse=True)
-            chosen = pending[:remaining_lookups]
-            self.lookups += len(chosen)
-            sem = asyncio.Semaphore(self.concurrency)
+        if files:
+            max_lookups, budget = self.file_max_lookups, self.file_budget
+            used, spent = self.file_lookups, self.file_spent
+        else:
+            max_lookups, budget = self.max_lookups, self.budget
+            used, spent = self.lookups, self.spent
+        remaining_lookups = max_lookups - used
+        remaining_time = budget - spent
+        not_looked_up = 0
+        unfinished = 0
+        if pending:
+            if remaining_lookups > 0 and remaining_time > 0:
+                if settings.IDENTITY_GATE_RELEVANCE_FIRST:
+                    # titles sharing a word with the requested show first, so
+                    # a near-name release is not starved by unrelated titles
+                    pending.sort(
+                        key=lambda k: (
+                            bool(_words(k) & self.expected_words),
+                            len(groups[k]),
+                        ),
+                        reverse=True,
+                    )
+                else:
+                    pending.sort(key=lambda k: len(groups[k]), reverse=True)
+                chosen = pending[:remaining_lookups]
+                not_looked_up = len(pending) - len(chosen)
+                if files:
+                    self.file_lookups += len(chosen)
+                else:
+                    self.lookups += len(chosen)
+                sem = asyncio.Semaphore(self.concurrency)
 
-            async def bounded(key):
-                async with sem:
-                    await self._lookup(key, raw[key])
+                async def bounded(key):
+                    async with sem:
+                        await self._lookup(key, raw[key])
 
-            started = time.monotonic()
-            tasks = [asyncio.ensure_future(bounded(k)) for k in chosen]
-            try:
-                _, not_done = await asyncio.wait(tasks, timeout=remaining_time)
-            finally:
-                self.spent += time.monotonic() - started
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            for key in chosen:
-                entry = _cache_get(key)
-                if entry is not None:
-                    verdicts[key] = self._verdict(key, entry)
+                started = time.monotonic()
+                tasks = [asyncio.ensure_future(bounded(k)) for k in chosen]
+                try:
+                    await asyncio.wait(tasks, timeout=remaining_time)
+                finally:
+                    elapsed = time.monotonic() - started
+                    if files:
+                        self.file_spent += elapsed
+                    else:
+                        self.spent += elapsed
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                        unfinished += 1
+                for key in chosen:
+                    entry = _cache_get(key)
+                    if entry is not None:
+                        verdicts[key] = self._verdict(key, entry)
+            else:
+                not_looked_up = len(pending)
+        if not_looked_up or unfinished:
+            logger.warning(
+                f"Identity gate: {not_looked_up} titles not looked up (lookup cap or "
+                f"time budget spent) and {unfinished} lookups unfinished for "
+                f"{self.title} ({self.media_id}){' [files]' if files else ''}; "
+                f"keeping their {'files' if files else 'torrents'} (fail open)"
+            )
 
         rejected = {k: v for k, v in verdicts.items() if v is not None}
         if not rejected:
@@ -291,14 +411,14 @@ class IdentityGate:
 
         kept = []
         counts = Counter()
-        for item in items:
-            parsed_title = getattr(item.get("parsed"), "parsed_title", None)
-            key = scrub(parsed_title) if isinstance(parsed_title, str) else None
+        for item, entry in zip(items, keys):
+            key = entry[0] if entry else None
             verdict = rejected.get(key)
             if verdict is None:
                 kept.append(item)
                 continue
             counts[key] += 1
+            parsed_title = getattr(item.get("parsed"), "parsed_title", None)
             _log_rejection(
                 f"🪪 Rejected (Other Show) | {item.get('title')} | "
                 f"Parsed: {parsed_title} | Is: {verdict[1]} ({verdict[0]}) | "
@@ -310,7 +430,22 @@ class IdentityGate:
         )
         logger.log(
             "FILTER",
-            f"🪪 Identity gate: rejected {sum(counts.values())} torrents of other "
+            f"🪪 Identity gate: rejected {sum(counts.values())} "
+            f"{'files' if files else 'torrents'} of other "
             f"shows for {self.title} ({self.media_id}): {summary}",
         )
         return kept
+
+
+async def clean_availability_files(files: list, episode_request: bool) -> list:
+    """Debrid file infos ({"title", "parsed", ...}) for the request being
+    served, minus extras (episode requests only) and files of another show.
+    Fails open; used before files are served or written to the torrent cache."""
+    if not files:
+        return files
+    if episode_request and settings.SKIP_EXTRA_FILES:
+        files = [f for f in files if not is_extra_file(f.get("title"))]
+    gate = current_gate.get()
+    if gate is not None and files:
+        files = await gate.filter_files(files)
+    return files

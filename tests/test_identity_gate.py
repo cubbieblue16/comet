@@ -225,6 +225,8 @@ def test_movies_and_non_imdb_untouched(monkeypatch):
 
 
 def test_cap_of_30_lookups_most_rows_first(monkeypatch):
+    monkeypatch.setattr(settings, "IDENTITY_GATE_MAX_LOOKUPS", 30)
+    monkeypatch.setattr(settings, "IDENTITY_GATE_RELEVANCE_FIRST", False)
     cat = use(monkeypatch, Catalog())
     items = []
     for i in range(45):
@@ -237,6 +239,7 @@ def test_cap_of_30_lookups_most_rows_first(monkeypatch):
 
 
 def test_cap_applies_per_request_across_calls(monkeypatch):
+    monkeypatch.setattr(settings, "IDENTITY_GATE_MAX_LOOKUPS", 30)
     cat = use(monkeypatch, Catalog())
     g = gate()
     run(g.filter([T(f"A {i}") for i in range(20)]))

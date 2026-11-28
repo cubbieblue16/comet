@@ -15,6 +15,7 @@ from comet.debrid.exceptions import DebridAuthError, DebridLinkGenerationError
 from comet.metadata.episode_index import EpisodeIndexService
 from comet.services.debrid_cache import schedule_cache_availability
 from comet.services.filtering import quick_alias_match
+from comet.services.identity import clean_availability_files, is_extra_file
 from comet.services.torrent_manager import torrent_update_queue
 from comet.utils.parsing import (ensure_multi_language, is_video,
                                  match_parsed_episode_target, parse_media_id)
@@ -446,6 +447,12 @@ class StremThru:
                             continue
 
                         filename_parsed = next(parsed_iter)
+                        if (
+                            is_episode_request
+                            and settings.SKIP_EXTRA_FILES
+                            and is_extra_file(file["name"])
+                        ):
+                            continue
 
                         parsed_season = (
                             filename_parsed.seasons[0]
@@ -489,11 +496,17 @@ class StremThru:
                         }
 
                         files.append(file_info)
-                        t_queue_start = time.perf_counter()
-                        await torrent_update_queue.add_torrent_info(
-                            file_info, self.media_only_id
-                        )
-                        t_queue += time.perf_counter() - t_queue_start
+
+        # Files whose own name belongs to another show are neither returned nor
+        # written to the torrent cache (fail open; own 2 s budget).
+        if not is_offcloud:
+            files = await clean_availability_files(files, is_episode_request)
+            for file_info in files:
+                t_queue_start = time.perf_counter()
+                await torrent_update_queue.add_torrent_info(
+                    file_info, self.media_only_id
+                )
+                t_queue += time.perf_counter() - t_queue_start
 
         t_match = time.perf_counter() - t_match_start
 
@@ -703,6 +716,14 @@ class StremThru:
                 }
 
                 scored_files.append(enriched_file)
+
+            if is_episode_request and settings.SKIP_EXTRA_FILES:
+                # an extra is never the episode file, unless nothing else matched
+                episode_files = [
+                    f for f in scored_files if not is_extra_file(f["title"])
+                ]
+                if episode_files:
+                    scored_files = episode_files
 
             if not scored_files:
                 if is_episode_request:

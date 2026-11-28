@@ -209,6 +209,22 @@ class AppSettings(BaseSettings):
     # Reject releases whose parsed show name is positively identified (catalog
     # lookup, exact name, different IMDb id) as a different series. Fails open.
     IDENTITY_GATE_ENABLED: Optional[bool] = True
+    # Per-request cap on catalog lookups for scraped torrents (it was a fixed
+    # 30 and later scraper batches found it already spent). Set 30 to restore.
+    IDENTITY_GATE_MAX_LOOKUPS: Optional[int] = 100
+    # Look up titles that share a word with the requested show before the rest,
+    # so a near-name release is never starved of a lookup by unrelated titles.
+    IDENTITY_GATE_RELEVANCE_FIRST: Optional[bool] = True
+    # Also challenge a release whose parsed title is the requested show but
+    # whose own name starts with a different near-name ("Talking Bad S01E01"
+    # with a stored parsed title "Breaking Bad").
+    IDENTITY_GATE_TITLE_HEAD: Optional[bool] = True
+    # Apply the gate to debrid file names (live availability check) before they
+    # are served or written to the torrent cache. Separate budget of 2 s.
+    IDENTITY_GATE_FILES: Optional[bool] = True
+    # Never pick deleted scenes, featurettes, behind the scenes, gag reels or
+    # bloopers as the file of an episode request.
+    SKIP_EXTRA_FILES: Optional[bool] = True
     AUTO_SCRAPE_DEBRID_ACCOUNT: Optional[bool] = False
     ENABLE_TMDB_IDS: Optional[bool] = True
     # JSON mapping of TMDB IDs to IMDB IDs, used when TMDB itself has no

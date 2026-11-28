@@ -11,6 +11,7 @@ from comet.scrapers.manager import scraper_manager
 from comet.scrapers.models import ScrapeRequest
 from comet.services.debrid_cache import schedule_background_write
 from comet.services.filtering import filter_worker
+from comet.services import identity as identity_module
 from comet.services.identity import IdentityGate
 from comet.services.ranking import rank_worker
 from comet.services.torrent_manager import torrent_update_queue
@@ -69,6 +70,8 @@ class TorrentManager:
         self.identity_gate = IdentityGate(
             title, aliases, media_only_id, media_type, is_kitsu
         )
+        # the debrid layer reaches this request's gate through the context
+        identity_module.current_gate.set(self.identity_gate)
 
         self.seen_hashes = set()
         self.torrents = {}
@@ -106,6 +109,7 @@ class TorrentManager:
     async def scrape_torrents(
         self,
     ):
+        identity_module.current_gate.set(self.identity_gate)
         # Reuse the air date already resolved by EpisodeIndexService upstream
         # to avoid duplicate TMDB API calls via DateEpisodeResolver.
         air_date = self.target_air_date
@@ -179,6 +183,7 @@ class TorrentManager:
         return await database.fetch_all(query, params)
 
     async def get_cached_torrents(self):
+        identity_module.current_gate.set(self.identity_gate)
         rows = []
         for cache_media_id in self.cache_media_ids:
             cache_rows = await self._fetch_cached_rows(cache_media_id)
@@ -253,6 +258,16 @@ class TorrentManager:
                 and self.media_type == "series"
                 and self.year >= _date.today().year - 1
                 and len(self.title.split()) <= 1
+            ):
+                continue
+
+            # a stored file of an episode request that is an extra (deleted
+            # scene, featurette...) is never the episode
+            if (
+                settings.SKIP_EXTRA_FILES
+                and self.search_episode is not None
+                and row["file_index"] is not None
+                and identity_module.is_extra_file(row["title"])
             ):
                 continue
 

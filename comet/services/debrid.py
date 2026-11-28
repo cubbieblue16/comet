@@ -2,6 +2,7 @@ import orjson
 from RTN import ParsedData
 
 from comet.debrid.manager import retrieve_debrid_availability
+from comet.services.identity import clean_availability_files
 from comet.services.debrid_cache import (get_cached_availability,
                                          get_cached_availability_any_service,
                                          schedule_cache_availability)
@@ -96,6 +97,12 @@ class DebridService:
             tracker_map,
             sources_map,
             target_air_date=target_air_date,
+        )
+
+        # Files of another show and extras (deleted scenes, featurettes...) must
+        # not be served or cached as the episode file (fail open).
+        availability = await clean_availability_files(
+            availability, season is not None and episode is not None
         )
 
         # NOTE: Do NOT early-return when availability is empty. We still want
