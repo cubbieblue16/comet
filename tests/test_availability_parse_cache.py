@@ -169,3 +169,114 @@ async def test_parse_filenames_empty_and_cached_names_skip_the_executor(monkeypa
     assert calls == [["A.S01E01.mkv", "B.S01E01.mkv"]]  # de-duplicated, in order
     await stremthru.parse_filenames(["B.S01E01.mkv", "C.S01E01.mkv"])
     assert calls[1] == ["C.S01E01.mkv"]  # only the new name is parsed
+
+
+# --- chunked parallel parse -------------------------------------------------
+
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+
+from comet.core import execution  # noqa: E402
+
+
+def _names(n):
+    return [f"Show.Name.S{(i // 20) + 1:02d}E{(i % 20) + 1:02d}.1080p.WEB-DL.x264-G{i}.mkv" for i in range(n)]
+
+
+@pytest.fixture
+def pool(monkeypatch):
+    """A thread pool standing in for the process pool, plus a record of every
+    batch_parse call (size of each chunk)."""
+    calls = []
+
+    def spy(filenames):
+        calls.append(list(filenames))
+        return batch_parse(filenames)
+
+    ex = ThreadPoolExecutor(max_workers=4)
+    monkeypatch.setattr(stremthru, "batch_parse", spy)
+    monkeypatch.setattr(stremthru, "get_executor", lambda: ex)
+    yield calls
+    ex.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_chunked_parse_matches_single_call_and_keeps_order(monkeypatch, pool):
+    names = _names(500)
+    monkeypatch.setattr(execution, "max_workers", 1)
+    single = await parse_filenames(names)
+    assert len(pool) == 1
+
+    stremthru._PARSE_CACHE.clear()
+    pool.clear()
+    monkeypatch.setattr(execution, "max_workers", 3)
+    monkeypatch.setattr(stremthru, "_PARSE_PARALLEL_MIN", 100)
+    chunked = await parse_filenames(names)
+
+    assert len(pool) == 3
+    # Threads may call in any order; each chunk must be a contiguous slice.
+    by_start = sorted(pool, key=lambda chunk: names.index(chunk[0]))
+    assert [n for chunk in by_start for n in chunk] == names
+    assert max(map(len, pool)) - min(map(len, pool)) <= 1  # balanced
+    assert [p.model_dump() for p in chunked] == [p.model_dump() for p in single]
+    assert [p.raw_title for p in chunked] == [p.raw_title for p in single]
+
+
+@pytest.mark.asyncio
+async def test_chunked_parse_dedupes_and_fills_cache_in_order(monkeypatch, pool):
+    base = _names(300)
+    names = base + base[:50] + base[::-1]  # repeats, mixed order
+    monkeypatch.setattr(execution, "max_workers", 4)
+    monkeypatch.setattr(stremthru, "_PARSE_PARALLEL_MIN", 100)
+    out = await parse_filenames(names)
+    assert sorted(n for chunk in pool for n in chunk) == sorted(base)  # each once
+    assert [p.raw_title for p in out] == [batch_parse([n])[0].raw_title for n in names]
+    assert list(stremthru._PARSE_CACHE) == base  # cache insertion order = first seen
+
+
+@pytest.mark.asyncio
+async def test_small_unseen_list_uses_one_call(monkeypatch, pool):
+    monkeypatch.setattr(execution, "max_workers", 3)
+    monkeypatch.setattr(stremthru, "_PARSE_PARALLEL_MIN", 100)
+    await parse_filenames(_names(99))
+    assert len(pool) == 1 and len(pool[0]) == 99
+
+
+@pytest.mark.asyncio
+async def test_threshold_counts_unseen_names_only(monkeypatch, pool):
+    names = _names(400)
+    monkeypatch.setattr(execution, "max_workers", 3)
+    monkeypatch.setattr(stremthru, "_PARSE_PARALLEL_MIN", 100)
+    await parse_filenames(names[:350])  # warm most of them
+    pool.clear()
+    await parse_filenames(names)  # only 50 unseen
+    assert len(pool) == 1 and len(pool[0]) == 50
+
+
+@pytest.mark.asyncio
+async def test_one_worker_config_uses_one_call(monkeypatch, pool):
+    monkeypatch.setattr(execution, "max_workers", 1)
+    monkeypatch.setattr(stremthru, "_PARSE_PARALLEL_MIN", 100)
+    await parse_filenames(_names(2000))
+    assert len(pool) == 1 and len(pool[0]) == 2000
+
+
+@pytest.mark.asyncio
+async def test_unset_workers_or_no_executor_uses_one_call(monkeypatch, pool):
+    monkeypatch.setattr(stremthru, "_PARSE_PARALLEL_MIN", 100)
+    monkeypatch.setattr(execution, "max_workers", None)
+    await parse_filenames(_names(500))
+    assert len(pool) == 1
+    stremthru._PARSE_CACHE.clear()
+    pool.clear()
+    monkeypatch.setattr(execution, "max_workers", 3)
+    monkeypatch.setattr(stremthru, "get_executor", lambda: None)
+    await parse_filenames(_names(500))
+    assert len(pool) == 1
+
+
+@pytest.mark.asyncio
+async def test_more_workers_than_names_never_makes_empty_chunks(monkeypatch, pool):
+    monkeypatch.setattr(execution, "max_workers", 8)
+    monkeypatch.setattr(stremthru, "_PARSE_PARALLEL_MIN", 2)
+    await parse_filenames(_names(3))
+    assert all(pool) and sorted(len(c) for c in pool) == [1, 1, 1]

@@ -7,6 +7,7 @@ from urllib.parse import quote, unquote
 import aiohttp
 from RTN import normalize_title, parse, title_match
 
+from comet.core import execution
 from comet.core.execution import get_executor
 from comet.core.logger import logger
 from comet.core.models import settings
@@ -39,6 +40,22 @@ def batch_parse(filenames):
 _PARSE_CACHE_MAX = 30000
 _PARSE_CACHE: OrderedDict[str, bytes] = OrderedDict()
 
+# Cold lists with at least this many unseen names are split across the process
+# pool workers instead of going to one worker as a single batch.
+_PARSE_PARALLEL_MIN = 64
+
+
+def _split_for_workers(names: list[str], workers: int) -> list[list[str]]:
+    """Up to `workers` contiguous, near-equal, non-empty chunks, in order."""
+    parts = min(workers, len(names))
+    size, extra = divmod(len(names), parts)
+    chunks, start = [], 0
+    for i in range(parts):
+        end = start + size + (1 if i < extra else 0)
+        chunks.append(names[start:end])
+        start = end
+    return chunks
+
 
 async def parse_filenames(filenames: list[str]) -> list:
     """Same result as batch_parse(filenames), parsing each distinct name once."""
@@ -57,9 +74,24 @@ async def parse_filenames(filenames: list[str]) -> list:
 
     if missing:
         loop = asyncio.get_running_loop()
-        parsed_missing = await loop.run_in_executor(
-            get_executor(), batch_parse, missing
-        )
+        executor = get_executor()
+        workers = execution.max_workers or 1
+        if (
+            executor is not None
+            and workers > 1
+            and len(missing) >= _PARSE_PARALLEL_MIN
+        ):
+            parts = await asyncio.gather(
+                *(
+                    loop.run_in_executor(executor, batch_parse, chunk)
+                    for chunk in _split_for_workers(missing, workers)
+                )
+            )
+            parsed_missing = [parsed for part in parts for parsed in part]
+        else:
+            parsed_missing = await loop.run_in_executor(
+                executor, batch_parse, missing
+            )
         for name, parsed in zip(missing, parsed_missing):
             blob = pickle.dumps(parsed, protocol=pickle.HIGHEST_PROTOCOL)
             blobs[name] = blob
