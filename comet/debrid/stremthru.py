@@ -1,5 +1,7 @@
 import asyncio
+import pickle
 import time
+from collections import OrderedDict
 from urllib.parse import quote, unquote
 
 import aiohttp
@@ -27,6 +29,45 @@ def batch_parse(filenames):
     for parsed in parsed_results:
         ensure_multi_language(parsed)
     return parsed_results
+
+
+# Bounded LRU of file name -> pickled ParsedData. Pack-heavy series requests
+# re-parse the same names (within one request and again for the next episode),
+# and RTN's native parse is ~93% of the parse phase. The blobs are pickles, the
+# same transport the process pool already uses, so every caller still gets its
+# own fresh ParsedData and a mutation can never leak between files or requests.
+_PARSE_CACHE_MAX = 30000
+_PARSE_CACHE: OrderedDict[str, bytes] = OrderedDict()
+
+
+async def parse_filenames(filenames: list[str]) -> list:
+    """Same result as batch_parse(filenames), parsing each distinct name once."""
+    blobs: dict[str, bytes] = {}
+    missing: list[str] = []
+    for name in filenames:
+        if name in blobs:
+            continue
+        blob = _PARSE_CACHE.get(name)
+        if blob is None:
+            blobs[name] = b""
+            missing.append(name)
+        else:
+            blobs[name] = blob
+            _PARSE_CACHE.move_to_end(name)
+
+    if missing:
+        loop = asyncio.get_running_loop()
+        parsed_missing = await loop.run_in_executor(
+            get_executor(), batch_parse, missing
+        )
+        for name, parsed in zip(missing, parsed_missing):
+            blob = pickle.dumps(parsed, protocol=pickle.HIGHEST_PROTOCOL)
+            blobs[name] = blob
+            _PARSE_CACHE[name] = blob
+        while len(_PARSE_CACHE) > _PARSE_CACHE_MAX:
+            _PARSE_CACHE.popitem(last=False)
+
+    return [pickle.loads(blobs[name]) for name in filenames]
 
 
 def split_answered_chunks(chunks: list[list[str]], responses: list):
@@ -329,11 +370,8 @@ class StremThru:
         parsed_iter = iter([])
         t_parse = 0.0
         if filenames_to_parse:
-            loop = asyncio.get_running_loop()
             t_parse_start = time.perf_counter()
-            parsed_results = await loop.run_in_executor(
-                get_executor(), batch_parse, filenames_to_parse
-            )
+            parsed_results = await parse_filenames(filenames_to_parse)
             t_parse = time.perf_counter() - t_parse_start
             parsed_iter = iter(parsed_results)
 
