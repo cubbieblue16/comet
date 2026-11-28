@@ -1,11 +1,22 @@
 import asyncio
 import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
 
 from comet.core.logger import logger
 from comet.core.models import settings
 from comet.scrapers.base import BaseScraper
 from comet.scrapers.helpers.date_queries import build_date_queries
 from comet.scrapers.models import ScrapeRequest
+
+
+PAGE_ATTEMPTS = 2
+PAGE_RETRY_DELAY = 0.5
+
+
+class _PageStatusError(Exception):
+    def __init__(self, status):
+        super().__init__(f"HTTP {status}")
+        self.status = status
 
 
 class BitmagnetScraper(BaseScraper):
@@ -55,33 +66,55 @@ class BitmagnetScraper(BaseScraper):
                 continue
         return torrents
 
+    async def _fetch_page(self, params):
+        async with self.session.get(
+            f"{self.url}/torznab/api", params=params
+        ) as response:
+            if response.status != 200:
+                raise _PageStatusError(response.status)
+            data_text = await response.text()
+            if not data_text.strip():
+                return []
+            root = ET.fromstring(data_text)
+            return self.parse_items(root)
+
     async def scrape_page(
         self, imdb_id, scrape_type, offset, limit, season=None, episode=None
     ):
-        try:
-            params = {
-                "t": scrape_type,
-                "imdbid": imdb_id,
-                "offset": offset,
-                "limit": limit,
-            }
-            if season is not None:
-                params["season"] = season
-            if episode is not None:
-                params["ep"] = episode
-            async with self.session.get(
-                f"{self.url}/torznab/api", params=params
-            ) as response:
-                data_text = await response.text()
-                if not data_text.strip():
-                    return []
-                root = ET.fromstring(data_text)
-                return self.parse_items(root)
-        except ET.ParseError:
-            return []
-        except Exception as e:
-            logger.warning(f"Error scraping BitMagnet page offset={offset}: {e}")
-            return []
+        """Returns the page's torrents ([] when the page is genuinely empty),
+        or None when the page failed twice (a failure is not "end of results")."""
+        params = {
+            "t": scrape_type,
+            "imdbid": imdb_id,
+            "offset": offset,
+            "limit": limit,
+        }
+        if season is not None:
+            params["season"] = season
+        if episode is not None:
+            params["ep"] = episode
+
+        reason = None
+        for attempt in range(PAGE_ATTEMPTS):
+            try:
+                return await self._fetch_page(params)
+            except ET.ParseError as e:
+                reason = f"XML parse error: {e}"
+            except _PageStatusError as e:
+                reason = f"HTTP {e.status}"
+            except Exception as e:
+                logger.warning(f"Error scraping BitMagnet page offset={offset}: {e}")
+                reason = f"{type(e).__name__}: {e}"
+
+            if attempt + 1 < PAGE_ATTEMPTS:
+                await asyncio.sleep(PAGE_RETRY_DELAY)
+
+        logger.warning(
+            f"BitMagnet page offset={offset} failed after {PAGE_ATTEMPTS} attempts "
+            f"(host={urlsplit(self.url).netloc}, t={scrape_type}, season={season}, "
+            f"ep={episode}): {reason}"
+        )
+        return None
 
     async def scrape_date_query(self, query: str, limit: int):
         try:
@@ -105,14 +138,10 @@ class BitmagnetScraper(BaseScraper):
             logger.warning(f"Error scraping BitMagnet date query '{query}': {e}")
             return []
 
-    async def scrape(self, request: ScrapeRequest):
+    async def scrape_pages(
+        self, imdb_id, scrape_type, limit, season=None, episode=None
+    ):
         torrents = []
-        limit = 100
-        imdb_id = request.media_only_id
-        scrape_type = "movie" if request.media_type == "movie" else "tvsearch"
-        season = request.season
-        episode = request.episode
-
         batch_size = settings.BITMAGNET_MAX_CONCURRENT_PAGES
         offset = 0
 
@@ -138,6 +167,12 @@ class BitmagnetScraper(BaseScraper):
 
             should_stop = False
             for batch_results in results:
+                if batch_results is None:
+                    # Page failed after its retry: keep what the other pages
+                    # of this batch returned, but stop paging.
+                    should_stop = True
+                    continue
+
                 if not batch_results:
                     should_stop = True
                     break
@@ -152,6 +187,48 @@ class BitmagnetScraper(BaseScraper):
                 break
 
             offset += batch_size * limit
+
+        return torrents
+
+    async def scrape(self, request: ScrapeRequest):
+        limit = 100
+        imdb_id = request.media_only_id
+        scrape_type = "movie" if request.media_type == "movie" else "tvsearch"
+        season = request.season
+        episode = request.episode
+
+        # Bitmagnet answers season+ep with torrents tagged with that exact
+        # episode only, so season packs never come back. A second, season-only
+        # query fetches them; non-matching single episodes in it are dropped
+        # later by the regular title-based episode filter in orchestration.
+        with_packs = (
+            settings.BITMAGNET_SEASON_PACKS
+            and request.media_type == "series"
+            and season is not None
+            and episode is not None
+        )
+        if with_packs:
+            torrents, pack_results = await asyncio.gather(
+                self.scrape_pages(imdb_id, scrape_type, limit, season, episode),
+                self.scrape_pages(imdb_id, scrape_type, limit, season, None),
+            )
+            existing_hashes = {t["infoHash"] for t in torrents}
+            added = 0
+            for torrent in pack_results:
+                info_hash = torrent["infoHash"]
+                if info_hash not in existing_hashes:
+                    existing_hashes.add(info_hash)
+                    torrents.append(torrent)
+                    added += 1
+
+            if added:
+                logger.debug(
+                    f"BitMagnet season query added {added} extra torrent(s) for {request.title}"
+                )
+        else:
+            torrents = await self.scrape_pages(
+                imdb_id, scrape_type, limit, season, episode
+            )
 
         # Date-based fallback for weekly shows that release as date-named
         # torrents (e.g. WWE SmackDown) instead of S##E##, which the

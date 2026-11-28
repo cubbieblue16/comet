@@ -161,6 +161,7 @@ class AppSettings(BaseSettings):
     )
     BITMAGNET_MAX_CONCURRENT_PAGES: Optional[int] = 5
     BITMAGNET_MAX_OFFSET: Optional[int] = 15000
+    BITMAGNET_SEASON_PACKS: Optional[bool] = True
     SCRAPE_TORRENTIO: Union[bool, str] = False
     TORRENTIO_URL: Union[str, List[str]] = "https://torrentio.strem.fun"
     SCRAPE_MEDIAFUSION: Union[bool, str] = False
