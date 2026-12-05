@@ -6,6 +6,11 @@ from comet.core.models import database, settings
 from comet.metadata.episode_index import EpisodeIndexService
 from comet.metadata.tmdb import TMDBApi
 
+# A title with no digital/physical date and no watch providers counts as
+# released only if its earliest known release is older than this. A film
+# still in theatres must stay blocked.
+OLD_TITLE_MIN_AGE_DAYS = 365
+
 
 class DigitalReleaseFilter:
     async def check_is_released(
@@ -51,6 +56,14 @@ class DigitalReleaseFilter:
                     has_watch_providers = await tmdb.has_watch_providers(tmdb_id)
                     if has_watch_providers:
                         # Treat as released a long time ago
+                        release_date_str = "1970-01-01"
+                if not release_date_str:
+                    earliest = await tmdb.get_earliest_movie_release_date(tmdb_id)
+                    if earliest and self._is_older_than_min_age(earliest):
+                        logger.warning(
+                            f"DigitalReleaseFilter: {media_id} has no digital release but "
+                            f"first released {earliest}. Allowing search."
+                        )
                         release_date_str = "1970-01-01"
 
             elif media_type == "series":
@@ -103,6 +116,13 @@ class DigitalReleaseFilter:
                 f"DigitalReleaseFilter: Error checking release status for {media_id}: {e}"
             )
             return True
+
+    def _is_older_than_min_age(self, date_str: str):
+        try:
+            age = datetime.now() - datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            return False
+        return age.days > OLD_TITLE_MIN_AGE_DAYS
 
     def _is_released(self, release_timestamp: float):
         if release_timestamp is None:

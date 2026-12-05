@@ -86,6 +86,40 @@ class TMDBApi:
             logger.error(f"TMDB: Error getting movie release date for {tmdb_id}: {e}")
             return None
 
+    async def get_earliest_movie_release_date(self, tmdb_id: str):
+        """Earliest release date of any type, falling back to the primary
+        release_date on the movie itself. None when unknown or on any error."""
+        try:
+            url = f"{self.base_url}/movie/{tmdb_id}/release_dates"
+            async with self.session.get(url, headers=self.headers) as response:
+                if response.status != 200:
+                    return None
+
+                data = await response.json()
+
+            release_dates = []
+            for result in data.get("results", []):
+                for release in result.get("release_dates", []):
+                    date_str = (release.get("release_date") or "").split("T")[0]
+                    if date_str:
+                        release_dates.append(date_str)
+
+            if release_dates:
+                return min(release_dates)
+
+            url = f"{self.base_url}/movie/{tmdb_id}"
+            async with self.session.get(url, headers=self.headers) as response:
+                if response.status != 200:
+                    return None
+
+                data = await response.json()
+                return data.get("release_date") or None
+        except Exception as e:
+            logger.error(
+                f"TMDB: Error getting earliest movie release date for {tmdb_id}: {e}"
+            )
+            return None
+
     async def get_episode_air_date(self, tmdb_id: str, season: int, episode: int):
         try:
             url = f"{self.base_url}/tv/{tmdb_id}/season/{season}/episode/{episode}"
