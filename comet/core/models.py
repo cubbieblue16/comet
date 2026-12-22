@@ -225,6 +225,12 @@ class AppSettings(BaseSettings):
     # Never pick deleted scenes, featurettes, behind the scenes, gag reels or
     # bloopers as the file of an episode request.
     SKIP_EXTRA_FILES: Optional[bool] = True
+    # Movies only: reject a release whose year is later than the movie's year
+    # + 1 when its parsed title is not the movie's title (or an alias) and its
+    # name does not carry the movie's own year. Stops sequels and same-word
+    # films ("Cinderella 2015" for "A Cinderella Story" 2004). Applies to new
+    # results and to stored rows at read time. False restores the old results.
+    MOVIE_LATER_YEAR_GATE: Optional[bool] = True
     AUTO_SCRAPE_DEBRID_ACCOUNT: Optional[bool] = False
     ENABLE_TMDB_IDS: Optional[bool] = True
     # JSON mapping of TMDB IDs to IMDB IDs, used when TMDB itself has no

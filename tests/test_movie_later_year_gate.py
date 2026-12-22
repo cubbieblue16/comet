@@ -1,0 +1,243 @@
+"""Later films served for an older movie ("A Cinderella Story" 2004 listed
+"Cinderella 2015").
+
+The movie year window has no upper bound, so a release passed on the loose
+title cascade alone (one of the two significant words is 50% overlap). On the
+live box 105 of the 227 stored rows of tt0356470 were other films: Cinderella
+2015 / 2021 / 2006, Another Cinderella Story 2008, A Cinderella Story
+Starstruck 2021. Release names below are taken from those rows.
+
+Tests that set MOVIE_LATER_YEAR_GATE False pin the old behaviour; the rest
+show the fix on new results (filter_worker) and on stored rows (read time).
+"""
+
+import asyncio
+
+import orjson
+import pytest
+from RTN import parse
+
+from comet.core.models import settings
+from comet.services.filtering import (filter_worker,
+                                      is_later_year_other_title,
+                                      movie_title_keys)
+
+TITLE = "A Cinderella Story"
+YEAR = 2004
+ACS = "tt0356470"
+
+OWN = [
+    "A.Cinderella.Story.2004.1080p.BluRay.x264-GRP",
+    "A Cinderella Story (2004) [1080p] [WEBRip] [5.1] [YTS.MX]",
+    "Cinderella Story 2004 720p BluRay x264",
+    "Cinderella Story, A (2004) DVDRip",
+    "A.Cinderella.Story.1080p.WEB-DL.mkv",
+    # same title, later year: a re-release or a mislabel, cannot be told apart
+    "A.Cinderella.Story.2008.720p.BluRay.x264-GRP",
+]
+
+OTHER_FILMS = [
+    "Cinderella.2015.1080p.BluRay.x265-RBG.mp4",
+    "Cinderella.2015.720p.BluRay.x264-SPARKS.mkv",
+    "Cinderella (2015) (2160p BluRay x265 10bit HDR Tigole).mkv",
+    "Cinderella.2021.1080p.WEBRip.x264.AAC5.1-[YTS.MX].mp4",
+    "Cinderella [2006]x264DVDrip(KoreanHorror).mp4",
+    "Another.Cinderella.Story.2008.1080p.BluRay.x264-GRP",
+    "A.Cinderella.Story.Starstruck.2021.1080p.WEB-DL.DDP5.1.H.264-GRP",
+]
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def _filter(names, title=TITLE, year=YEAR, media_type="movie", aliases=None):
+    torrents = [{"title": n} for n in names]
+    kept = filter_worker(torrents, title, year, None, media_type, aliases or {}, False)
+    return [t["title"] for t in kept]
+
+
+# ---- the rule ------------------------------------------------------------
+
+def _other(name, title=TITLE, year=YEAR, media_type="movie", year_end=None, aliases=None):
+    parsed = parse(name)
+    return is_later_year_other_title(
+        media_type,
+        year,
+        year_end,
+        movie_title_keys(title, aliases or {}),
+        name,
+        parsed.parsed_title,
+        parsed.year,
+    )
+
+
+@pytest.mark.parametrize("name", OTHER_FILMS)
+def test_rule_flags_later_films(name):
+    assert _other(name) is True
+
+
+@pytest.mark.parametrize("name", OWN)
+def test_rule_keeps_own_releases(name):
+    assert _other(name) is False
+
+
+def test_rule_keeps_release_that_names_the_movie_year():
+    # collection: later year parsed, but the movie's own year is in the name
+    name = "The Addams Family 1991 1993 1998 2019 2021 + Series threesixtyp"
+    assert parse(name).year > 1994
+    assert _other(name, title="Addams Family Values", year=1993) is False
+    # same pack without the movie's year is another film's release
+    assert _other("The Addams Family 2019 1080p BluRay x264-GRP", title="Addams Family Values", year=1993) is True
+
+
+def test_rule_keeps_same_title_with_later_year():
+    # festival year 2022, release year 2024: same film
+    assert _other("Hundreds of Beavers 2024 1080p AMZN WEB-DL AAC2 0 H 264-FLUX mkv", title="Hundreds of Beavers", year=2022) is False
+
+
+@pytest.mark.parametrize(
+    "name,title,year",
+    [
+        ("Blade.Runner.The.Final.Cut.2007.1080p.BluRay.x264-GRP", "Blade Runner", 1982),
+        ("Apocalypse.Now.Redux.2001.1080p.BluRay.x264-GRP", "Apocalypse Now", 1979),
+        ("Avengers.Endgame.Encore.2026.IMAX.1080p.AAC5.1.10bit.H.265-AK", "Avengers: Endgame", 2019),
+        ("Close.Encounters.of.the.Third.Kind.40th.Anniversary.2017.2160p.BluRay-GRP", "Close Encounters of the Third Kind", 1977),
+        ("The.Abyss.Special.Edition.2024.2160p.WEB-DL-GRP", "The Abyss", 1989),
+    ],
+)
+def test_rule_keeps_re_release_editions(name, title, year):
+    assert parse(name).year > year + 1
+    assert _other(name, title=title, year=year) is False
+
+
+@pytest.mark.parametrize(
+    "name,title,year",
+    [
+        ("Step Up 3D (2010) UpScaled 2160p H265", "Step Up", 2006),
+        ("Transformers One 2024 MULTi VFF 1080p WEB EAC3 5 1 x264-FW mkv", "Transformers", 2007),
+        ("Frozen II 2019 1080p BluRay x264-OFT.mkv", "Frozen", 2013),
+        ("PAW Patrol The Mighty Movie 2023 FRENCH 1080p WEB H265-FW", "PAW Patrol: The Movie", 2021),
+        ("The.Godfather.Part.III.1990.The.Coppola.Restoration.MULTI.BRRip.x264.mkv", "The Godfather", 1972),
+    ],
+)
+def test_rule_flags_sequels(name, title, year):
+    assert _other(name, title=title, year=year) is True
+
+
+def test_rule_keeps_year_plus_one():
+    assert _other("Cinderella.2005.1080p.BluRay.x264-GRP") is False
+
+
+def test_rule_alias_counts_as_own_title():
+    name = "Cinderella.2015.1080p.BluRay.x264-GRP"
+    assert _other(name, aliases={"ez": ["Cinderella"]}) is False
+
+
+def test_rule_series_and_ranges_untouched():
+    name = "Cinderella.2015.1080p.BluRay.x264-GRP"
+    assert _other(name, media_type="series") is False
+    assert _other(name, year_end=2030) is False
+    assert _other(name, year=None) is False
+
+
+def test_rule_unknown_keeps():
+    keys = movie_title_keys(TITLE, {})
+    assert is_later_year_other_title("movie", YEAR, None, keys, "x", None, 2015) is False
+    assert is_later_year_other_title("movie", YEAR, None, keys, "x", "Cinderella", None) is False
+    assert is_later_year_other_title("movie", YEAR, None, frozenset(), "x", "Cinderella", 2015) is False
+    assert is_later_year_other_title("movie", YEAR, None, keys, None, "Cinderella", 2015) is True
+
+
+# ---- new results: filter_worker -------------------------------------------
+
+def test_filter_worker_old_behaviour_serves_other_films(monkeypatch):
+    monkeypatch.setattr(settings, "MOVIE_LATER_YEAR_GATE", False)
+    kept = _filter(OWN + OTHER_FILMS)
+    assert kept == OWN + OTHER_FILMS
+
+
+def test_filter_worker_drops_other_films(monkeypatch):
+    monkeypatch.setattr(settings, "MOVIE_LATER_YEAR_GATE", True)
+    kept = _filter(OWN + OTHER_FILMS)
+    assert kept == OWN
+
+
+def test_filter_worker_series_unchanged(monkeypatch):
+    names = ["Cinderella.2015.S01E01.1080p.WEB.h264-GRP", "A.Cinderella.Story.S01E01.2015.1080p.WEB.h264-GRP"]
+    monkeypatch.setattr(settings, "MOVIE_LATER_YEAR_GATE", False)
+    before = _filter(names, media_type="series")
+    monkeypatch.setattr(settings, "MOVIE_LATER_YEAR_GATE", True)
+    assert _filter(names, media_type="series") == before
+
+
+# ---- stored rows: read time -----------------------------------------------
+
+def _manager(**kw):
+    from comet.services.orchestration import TorrentManager
+
+    args = dict(
+        media_type="movie",
+        media_full_id=ACS,
+        media_only_id=ACS,
+        title=TITLE,
+        year=YEAR,
+        year_end=None,
+        season=None,
+        episode=None,
+        aliases={},
+        remove_adult_content=False,
+    )
+    args.update(kw)
+    return TorrentManager(**args)
+
+
+def _row(h, name):
+    return {
+        "info_hash": h,
+        "file_index": None,
+        "title": name,
+        "seeders": 1,
+        "size": 1,
+        "tracker": "DMM",
+        "sources_json": "[]",
+        "parsed_json": orjson.dumps(parse(name).model_dump()).decode(),
+        "episode": None,
+        "updated_at": 1,
+    }
+
+
+def _load(monkeypatch, tm, names):
+    rows = [_row(f"h{i}", n) for i, n in enumerate(names)]
+
+    async def fake_fetch(self, media_id):
+        return rows
+
+    monkeypatch.setattr(type(tm), "_fetch_cached_rows", fake_fetch)
+    run(tm.get_cached_torrents())
+    return [t["title"] for t in tm.torrents.values()]
+
+
+def test_stored_rows_old_behaviour(monkeypatch):
+    monkeypatch.setattr(settings, "MOVIE_LATER_YEAR_GATE", False)
+    assert _load(monkeypatch, _manager(), OWN + OTHER_FILMS) == OWN + OTHER_FILMS
+
+
+def test_stored_rows_of_other_films_hidden(monkeypatch):
+    monkeypatch.setattr(settings, "MOVIE_LATER_YEAR_GATE", True)
+    assert _load(monkeypatch, _manager(), OWN + OTHER_FILMS) == OWN
+
+
+def test_stored_rows_series_unchanged(monkeypatch):
+    monkeypatch.setattr(settings, "MOVIE_LATER_YEAR_GATE", True)
+    monkeypatch.setattr(settings, "IDENTITY_GATE_ENABLED", False)
+    tm = _manager(media_type="series", media_full_id=f"{ACS}:1:1", season=1, episode=1)
+    names = ["Cinderella.2015.S01E01.1080p.WEB.h264-GRP"]
+    rows = [dict(_row("h0", names[0]), episode=1)]
+
+    async def fake_fetch(self, media_id):
+        return rows
+
+    monkeypatch.setattr(type(tm), "_fetch_cached_rows", fake_fetch)
+    run(tm.get_cached_torrents())
+    assert [t["title"] for t in tm.torrents.values()] == names

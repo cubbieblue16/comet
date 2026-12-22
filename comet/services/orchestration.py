@@ -10,7 +10,9 @@ from comet.core.models import CometSettingsModel, database, settings
 from comet.scrapers.manager import scraper_manager
 from comet.scrapers.models import ScrapeRequest
 from comet.services.debrid_cache import schedule_background_write
-from comet.services.filtering import filter_worker
+from comet.services.filtering import (filter_worker,
+                                      is_later_year_other_title,
+                                      movie_title_keys)
 from comet.services import identity as identity_module
 from comet.services.identity import IdentityGate
 from comet.services.ranking import rank_worker
@@ -219,6 +221,13 @@ class TorrentManager:
 
             rows = list(best_rows.values())
 
+        # Rows stored before the later-year gate existed (see filtering.py).
+        later_year_title_keys = (
+            movie_title_keys(self.title, self.aliases)
+            if settings.MOVIE_LATER_YEAR_GATE and self.media_type == "movie"
+            else frozenset()
+        )
+
         loaded = {}
         for row in rows:
             parsed_data = ParsedData(**orjson.loads(row["parsed_json"]))
@@ -258,6 +267,17 @@ class TorrentManager:
                 and self.media_type == "series"
                 and self.year >= _date.today().year - 1
                 and len(self.title.split()) <= 1
+            ):
+                continue
+
+            if later_year_title_keys and is_later_year_other_title(
+                self.media_type,
+                self.year,
+                self.year_end,
+                later_year_title_keys,
+                row["title"],
+                parsed_data.parsed_title,
+                parsed_data.year,
             ):
                 continue
 

@@ -1,3 +1,4 @@
+import re
 from collections import OrderedDict, defaultdict
 from datetime import date as _date
 from threading import Event, Lock
@@ -91,6 +92,87 @@ def _digit_tokens_match(expected_normalized: str, text_normalized: str) -> bool:
 
 def scrub(t: str):
     return " ".join(normalize_title(t).split())
+
+
+_ARTICLES = frozenset({"the", "a", "an"})
+_YEAR_TOKEN = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+
+
+# Words a re-release adds to the title of the same film ("Blade Runner The
+# Final Cut" 2007, "Apocalypse Now Redux" 2001, "Avengers Endgame Encore").
+_EDITION_WORDS = frozenset({
+    "cut", "final", "redux", "restored", "restoration", "remastered",
+    "remaster", "encore", "special", "edition", "anniversary", "version",
+    "roadshow", "extended", "unrated", "uncut", "theatrical", "director",
+    "directors", "despecialized", "imax", "ultimate", "collectors",
+    "criterion", "rerelease",
+})
+_ORDINAL = re.compile(r"\d+(?:st|nd|rd|th)")
+
+
+def _is_edition_word(word: str) -> bool:
+    return word in _EDITION_WORDS or _ORDINAL.fullmatch(word) is not None
+
+
+def _title_key(text: str) -> tuple:
+    """Words of a title without articles, order-free, so "Cinderella Story, A"
+    and "A Cinderella Story" give the same key."""
+    return tuple(sorted(w for w in scrub(text).split() if w not in _ARTICLES))
+
+
+def movie_title_keys(title: str, aliases: dict) -> frozenset:
+    """Keys of every name the requested movie goes by (title and aliases)."""
+    keys = {_title_key(title)} if title else set()
+    for titles in (aliases or {}).values():
+        for alias in titles:
+            if alias:
+                keys.add(_title_key(alias))
+    keys.discard(())
+    return frozenset(keys)
+
+
+def is_later_year_other_title(
+    media_type: str,
+    year: int,
+    year_end: int,
+    title_keys: frozenset,
+    torrent_title: str,
+    parsed_title: str,
+    parsed_year: int,
+) -> bool:
+    """True when a release offered for a movie is a different, later film.
+
+    The year window for movies has no upper bound (re-releases, festival
+    year versus release year, yearly events), so a sequel or an unrelated
+    film that shares a title word passed on a loose title match alone:
+    "Cinderella 2015" and "Another Cinderella Story 2008" were served for
+    "A Cinderella Story" (2004).  A release is rejected only when all hold:
+    its year is later than the movie's year + 1, its parsed title is not one
+    of the movie's own names (edition words such as "Final Cut" aside), and
+    its name does not carry the movie's own year (a collection such as
+    "... 1991 1993 2019" still holds the movie).
+    Anything unknown keeps the release.
+    """
+    if media_type != "movie" or not year or year_end:
+        return False
+    if not parsed_year or not parsed_title or not title_keys:
+        return False
+    if parsed_year <= year + 1:
+        return False
+    parsed_key = _title_key(parsed_title)
+    if parsed_key in title_keys:
+        return False
+    parsed_words = set(parsed_key)
+    for key in title_keys:
+        own_words = set(key)
+        if own_words <= parsed_words and all(
+            _is_edition_word(word) for word in parsed_words - own_words
+        ):
+            return False
+    own_years = {str(year - 1), str(year), str(year + 1)}
+    if own_years.intersection(_YEAR_TOKEN.findall(torrent_title or "")):
+        return False
+    return True
 
 
 class _ParseCacheShard:
@@ -270,6 +352,11 @@ def filter_worker(
     tz_aliases.add(title_scrubbed)
 
     ez_aliases_normalized = list(tz_aliases)
+    later_year_title_keys = (
+        movie_title_keys(title, aliases)
+        if settings.MOVIE_LATER_YEAR_GATE and media_type == "movie"
+        else frozenset()
+    )
     min_year = 0
     max_year = _date.today().year + 1
 
@@ -350,6 +437,20 @@ def filter_worker(
                     f"📅 Rejected (Year Mismatch) | {torrent_title} | Year: {parsed.year} | Expected: {expected}"
                 )
                 continue
+
+        if later_year_title_keys and is_later_year_other_title(
+            media_type,
+            year,
+            year_end,
+            later_year_title_keys,
+            torrent_title,
+            parsed.parsed_title,
+            parsed.year,
+        ):
+            _log_exclusion(
+                f"📅 Rejected (Later Year, Other Title) | {torrent_title} | Parsed: {parsed.parsed_title} | Year: {parsed.year} | Expected: {title} ({year})"
+            )
+            continue
 
         # Reboot/revival protection: for a brand-new SINGLE-WORD-titled
         # series, require the year in the torrent filename.  Without it
