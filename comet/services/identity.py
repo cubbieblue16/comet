@@ -54,7 +54,10 @@ REMAKE_TIMEOUT = 3.0
 REMAKE_FAILURE_BACKOFF = 60.0
 # The movie search is ordered by popularity. A same-name film is a remake only
 # in this many first results, or when it is listed above the requested film.
-REMAKE_MAX_RANK = 3
+# Measured on the live store: 3 let "The Little Mermaid" (2024, 4th) and
+# "Inside" (2024, 10th) through; an obscure namesake sits lower ("Titanic"
+# 2012 is 14th, "Alien" 2024 is 15th).
+REMAKE_MAX_RANK = 10
 _remake_down_until = 0.0
 # File names have their own meter: the worst case a request can wait on the
 # file gate is FILE_BUDGET seconds (the torrent gate's 4 s is unchanged).

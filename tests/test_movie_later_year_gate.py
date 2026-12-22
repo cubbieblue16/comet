@@ -219,6 +219,34 @@ def test_rule_keeps_a_marked_reissue_under_a_shorter_title(name):
     assert _other(name, title="Léon: The Professional", year=1994) is False
 
 
+def test_rule_keeps_a_marked_reissue_under_a_misspelled_title():
+    name = "Avengers.Engdame.Encore.2026.MULTi.VF2.1080p.WEB.H264-SUPPLY.mkv"
+    assert _other(name, title="Avengers: Endgame", year=2019) is False
+
+
+# names from the live store: a sequel's re-issue is still the sequel
+@pytest.mark.parametrize(
+    "name,title,year",
+    [
+        ("National Lampoons Christmas Vacation 1989 Remastered 1080p BluRay x264-RiPRG mkv", "National Lampoon's Vacation", 1983),
+        ("Back.to.the.Future.Part.III.1990.REMASTERED.MULTi.1080p.BluRay.x264.DTS.AC3-DENDA.mkv", "Back to the Future", 1985),
+        ("The.Matrix.Revolutions.2003.REMASTERED.BDRip.1080p.HDReactor.mkv", "The Matrix", 1999),
+        ("Die Hard 2 Die Harder 1990 REMASTERED 1080p BluRay HEVC x265 5 1 BONE", "Die Hard", 1988),
+        ("The.Godfather.Part.III.1990.The.Coppola.Restoration.1080p.BluRay.DTS-HD.MA.5.1.x264-LEGi0N.mkv", "The Godfather", 1972),
+        ("The Santa Clause 2 2002 10th Anniversary Edition iNTERNAL BluRay 1080p MULTi REMUX AVC DTS-HD MA 5 1-Aish", "The Santa Clause", 1994),
+    ],
+)
+def test_rule_rejects_a_sequels_reissue(name, title, year):
+    assert _other(name, title=title, year=year) is True
+
+
+def test_release_group_is_not_a_reissue_marker():
+    assert has_reissue_marker("Cinderella.2015.1080p.BluRay.x264-DiAMOND") is False
+    assert has_reissue_marker("Cinderella.2015.1080p.BluRay.x264-DiAMOND.mkv") is False
+    assert has_reissue_marker("Cinderella.2015.Diamond.Edition.1080p.BluRay.x264-GRP") is True
+    assert _other("Cinderella.2015.1080p.BluRay.x264-DiAMOND.mkv") is True
+
+
 @pytest.mark.parametrize(
     "name",
     [

@@ -223,17 +223,19 @@ def listing(title, size, own_id, own_year, own_rank, others):
 @pytest.mark.parametrize(
     "title,own_id,own_year,own_rank,others,rejected",
     [
-        ("Titanic", "tt0120338", 1997, 1, {5: 2023, 14: 2012, 15: 2018}, set()),
+        ("Titanic", "tt0120338", 1997, 1, {5: 2023, 14: 2012, 15: 2018}, {2023}),
         ("Alien", "tt0078748", 1979, 1, {15: 2024}, set()),
-        ("The Little Mermaid", LM, 1989, 2, {1: 2023, 3: 2018, 4: 2024}, {2023, 2018}),
+        ("The Little Mermaid", LM, 1989, 2, {1: 2023, 3: 2018, 4: 2024, 14: 2021}, {2023, 2018, 2024}),
         ("Dumbo", "tt0033563", 1941, 1, {2: 2019}, {2019}),
         ("Silent Night", "tt11628854", 2021, 2, {1: 2023}, {2023}),
-        ("Inside", "tt0856288", 2007, 5, {4: 2023, 9: 2012, 10: 2024}, {2023}),
-        ("Beauty and the Beast", "tt0101414", 1991, 1, {2: 2017, 3: 2014, 6: 2010}, {2017, 2014}),
-        # requested film not in the results: only the first three count
-        ("Dumbo", "tt0033563", 1941, 0, {3: 2019, 4: 2022}, {2019}),
+        ("Inside", "tt0856288", 2007, 5, {4: 2023, 9: 2012, 10: 2024, 14: 2016}, {2023, 2012, 2024}),
+        ("Beauty and the Beast", "tt0101414", 1991, 1, {2: 2017, 3: 2014, 6: 2010, 13: 1977}, {2017, 2014, 2010}),
+        # requested film not in the results: only the first ten count
+        ("Dumbo", "tt0033563", 1941, 0, {10: 2019, 11: 2022}, {2019}),
+        # listed above the requested film: counts at any rank
+        ("Inside", "tt0856288", 2007, 15, {12: 2023, 16: 2024}, {2023}),
     ],
-    ids=["titanic", "alien", "mermaid", "dumbo", "silent-night", "inside", "beauty", "own-unlisted"],
+    ids=["titanic", "alien", "mermaid", "dumbo", "silent-night", "inside", "beauty", "own-unlisted", "above-own"],
 )
 def test_only_well_known_films_count(monkeypatch, title, own_id, own_year, own_rank, others, rejected):
     size = max([own_rank, *others])
@@ -245,7 +247,7 @@ def test_only_well_known_films_count(monkeypatch, title, own_id, own_year, own_r
 
 
 def test_an_entry_without_a_year_still_takes_a_rank(monkeypatch):
-    movies = [(f"tt700000{i}", TITLE, None) for i in range(3)]
+    movies = [(f"tt70000{i:02d}", TITLE, None) for i in range(identity.REMAKE_MAX_RANK)]
     use(monkeypatch, Catalog(movies + [(REMAKE, TITLE, 2023)]))
     assert titles(run(gate().filter(items(R2023)))) == [R2023]
 
