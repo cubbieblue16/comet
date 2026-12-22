@@ -509,6 +509,14 @@ def test_stored_rows_of_the_remake_are_hidden(monkeypatch):
     assert cat.calls == [TITLE]
 
 
+def test_account_scrape_torrents_pass_the_remake_gate(monkeypatch):
+    use(monkeypatch, Catalog())
+    found = dict(zip(("a", "b"), items(R2023, R1989)))
+    out = run(_manager().filter_account_torrents(found))
+    assert out == {"b": found["b"]}
+    assert run(_manager().filter_account_torrents({})) == {}
+
+
 def test_one_lookup_across_stored_rows_and_scraper_batches(monkeypatch):
     cat = use(monkeypatch, Catalog(exc=RuntimeError("down")))
     tm = _manager()

@@ -807,6 +807,9 @@ async def stream(
             target_air_date=target_air_date,
             reject_unknown_episode_files=strict_episode_matching,
         )
+        account_torrents = await torrent_manager.filter_account_torrents(
+            account_torrents
+        )
 
         for info_hash, account_torrent in account_torrents.items():
             existing_torrent = torrent_manager.torrents.get(info_hash)

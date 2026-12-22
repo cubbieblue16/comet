@@ -100,6 +100,12 @@ class TorrentManager:
             logger.warning(f"Remake gate error, keeping all torrents: {exc!r}")
             return torrents
 
+    async def filter_account_torrents(self, account_torrents: dict) -> dict:
+        """Debrid account torrents (info_hash -> torrent) minus remakes."""
+        found = list(account_torrents.values())
+        kept = {id(t) for t in await self._remake_filter(found)}
+        return {h: t for h, t in account_torrents.items() if id(t) in kept}
+
     def _matches_requested_scope(
         self,
         parsed: ParsedData,
