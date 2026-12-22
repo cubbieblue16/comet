@@ -201,10 +201,8 @@ def is_later_year_other_title(
     "Cinderella 2015" and "Another Cinderella Story 2008" were served for
     "A Cinderella Story" (2004).  A release is rejected only when all hold:
     its year is later than the movie's year + 1, its parsed title is not one
-    of the movie's own names (edition words such as "Final Cut" aside), it
-    is not a marked re-issue ("Remastered", which the parser strips from the
-    parsed title) under a short form of the movie's title, and its name does
-    not carry the movie's own year (a collection
+    of the movie's own names (edition words such as "Final Cut" aside), and
+    its name does not carry the movie's own year (a collection
     such as "... 1991 1993 2019" still holds the movie).
     Anything unknown keeps the release.
     """
@@ -216,7 +214,6 @@ def is_later_year_other_title(
         return False
     # a dual-title name ("Brat / Brother", "Le Samourai AKA The Godson") is
     # the movie when any one of its parts is
-    short_form = False
     for part in [parsed_title, *_TITLE_PARTS.split(parsed_title)]:
         parsed_key = _title_key(part)
         if not parsed_key:
@@ -224,7 +221,6 @@ def is_later_year_other_title(
         if same_movie_title(part, title_keys):
             return False
         parsed_words = set(parsed_key)
-        plain_words = {w for w in parsed_words if not _is_edition_word(w)}
         # the same with edition words around ("X Men Final Cut" for "X-Men")
         core = [w for w in scrub(part).split() if not _is_edition_word(w)]
         if any((form,) in title_keys for form in _joined_forms(core)):
@@ -239,16 +235,10 @@ def is_later_year_other_title(
             # read as the release year
             if str(parsed_year) in own_words:
                 return False
-            # a short or misspelled form of the title ("Leon" for "Leon: The
-            # Professional"): shares a word and has no more words than the
-            # title. A sequel adds words ("The Matrix Revolutions").
-            if plain_words & own_words and len(plain_words) <= len(own_words):
-                short_form = True
-    if names_own_year(torrent_title, year):
-        return False
-    # a marked re-issue under a short form of the title is the movie; under a
-    # longer title it is a sequel's re-issue ("Die Hard 2 1990 Remastered")
-    return not (short_form and has_reissue_marker(torrent_title))
+    # A re-issue word in the name does not keep it: under another title it is
+    # another film's re-issue ("Die Hard 2 1990 Remastered" for "Die Hard",
+    # "Cinderella 2015 Remastered" for "A Cinderella Story").
+    return not names_own_year(torrent_title, year)
 
 
 class _ParseCacheShard:

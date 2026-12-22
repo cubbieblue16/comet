@@ -208,20 +208,21 @@ def test_rule_joined_spelling_with_edition_words():
     assert is_later_year_other_title("movie", 2000, None, keys, "x", "X Men The Last Stand", 2006) is True
 
 
+# a shared word is not enough: these are other films with a re-issue word
 @pytest.mark.parametrize(
-    "name",
+    "name,title,year",
     [
-        "Leon.2015.Remastered.1080p.BluRay-GRP",
-        "Leon.2015.Diamond-Edition.1080p.BluRay-GRP",
+        ("Cinderella.2015.REMASTERED.1080p.BluRay.x264-GRP", "A Cinderella Story", 2004),
+        ("The.Dark.Tower.2017.REMASTERED.1080p.BluRay.x264-GRP", "The Dark Knight", 2008),
+        ("Little.Women.2019.REMASTERED.1080p.BluRay.x264-GRP", "The Little Mermaid", 1989),
+        ("Avengers.Infinity.War.2026.Encore.1080p.WEB.H264-GRP", "Avengers: Endgame", 2019),
+        ("Avengers.2026.Remastered.1080p.WEB.H264-GRP", "Avengers: Endgame", 2019),
+        # known limit: a short title is not told apart from another film
+        ("Leon.2015.Remastered.1080p.BluRay-GRP", "Léon: The Professional", 1994),
     ],
 )
-def test_rule_keeps_a_marked_reissue_under_a_shorter_title(name):
-    assert _other(name, title="Léon: The Professional", year=1994) is False
-
-
-def test_rule_keeps_a_marked_reissue_under_a_misspelled_title():
-    name = "Avengers.Engdame.Encore.2026.MULTi.VF2.1080p.WEB.H264-SUPPLY.mkv"
-    assert _other(name, title="Avengers: Endgame", year=2019) is False
+def test_rule_rejects_another_films_reissue(name, title, year):
+    assert _other(name, title=title, year=year) is True
 
 
 # names from the live store: a sequel's re-issue is still the sequel
