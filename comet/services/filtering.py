@@ -105,8 +105,11 @@ _EDITION_WORDS = frozenset({
     "remaster", "encore", "special", "edition", "anniversary", "version",
     "roadshow", "extended", "unrated", "uncut", "theatrical", "director",
     "directors", "despecialized", "imax", "ultimate", "collectors",
-    "criterion", "rerelease",
+    "criterion", "rerelease", "3d", "4k", "uhd", "hybrid", "open", "matte",
+    "signature", "collection", "diamond", "platinum", "skynet", "disney",
+    "disneys",
 })
+_TITLE_PARTS = re.compile(r"\s+aka\s+|\s*[/|]\s*", re.IGNORECASE)
 _ORDINAL = re.compile(r"\d+(?:st|nd|rd|th)")
 
 
@@ -159,16 +162,25 @@ def is_later_year_other_title(
         return False
     if parsed_year <= year + 1:
         return False
-    parsed_key = _title_key(parsed_title)
-    if parsed_key in title_keys:
-        return False
-    parsed_words = set(parsed_key)
-    for key in title_keys:
-        own_words = set(key)
-        if own_words <= parsed_words and all(
-            _is_edition_word(word) for word in parsed_words - own_words
-        ):
+    # a dual-title name ("Brat / Brother", "Le Samourai AKA The Godson") is
+    # the movie when any one of its parts is
+    for part in [parsed_title, *_TITLE_PARTS.split(parsed_title)]:
+        parsed_key = _title_key(part)
+        if not parsed_key:
+            continue
+        if parsed_key in title_keys:
             return False
+        parsed_words = set(parsed_key)
+        for key in title_keys:
+            own_words = set(key)
+            if own_words <= parsed_words and all(
+                _is_edition_word(word) for word in parsed_words - own_words
+            ):
+                return False
+            # a year that is part of the title ("Class of 1999", 1990) is
+            # read as the release year
+            if str(parsed_year) in own_words:
+                return False
     own_years = {str(year - 1), str(year), str(year + 1)}
     if own_years.intersection(_YEAR_TOKEN.findall(torrent_title or "")):
         return False

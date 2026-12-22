@@ -104,6 +104,13 @@ def test_rule_keeps_same_title_with_later_year():
         ("Avengers.Endgame.Encore.2026.IMAX.1080p.AAC5.1.10bit.H.265-AK", "Avengers: Endgame", 2019),
         ("Close.Encounters.of.the.Third.Kind.40th.Anniversary.2017.2160p.BluRay-GRP", "Close Encounters of the Third Kind", 1977),
         ("The.Abyss.Special.Edition.2024.2160p.WEB-DL-GRP", "The Abyss", 1989),
+        ("Jurassic.Park.3D.2013.1080p.BluRay.x264-GRP", "Jurassic Park", 1993),
+        ("The.Thing.4K.Remastered.2016.1080p.BluRay.x264-GRP", "The Thing", 1982),
+        ("Jaws.Open.Matte.2012.1080p.BluRay.x264-GRP", "Jaws", 1975),
+        ("Beauty.and.the.Beast.Signature.Collection.2016.1080p.BluRay-GRP", "Beauty and the Beast", 1991),
+        ("Disneys.The.Lion.King.2011.1080p.BluRay.x264-GRP", "The Lion King", 1994),
+        ("Le.Samourai.AKA.The.Godson.2011.1080p.BluRay.x264-GRP", "Le Samouraï", 1967),
+        ("Class.of.1999.1080p.BluRay.x264-GRP", "Class of 1999", 1990),
     ],
 )
 def test_rule_keeps_re_release_editions(name, title, year):
@@ -114,7 +121,6 @@ def test_rule_keeps_re_release_editions(name, title, year):
 @pytest.mark.parametrize(
     "name,title,year",
     [
-        ("Step Up 3D (2010) UpScaled 2160p H265", "Step Up", 2006),
         ("Transformers One 2024 MULTi VFF 1080p WEB EAC3 5 1 x264-FW mkv", "Transformers", 2007),
         ("Frozen II 2019 1080p BluRay x264-OFT.mkv", "Frozen", 2013),
         ("PAW Patrol The Mighty Movie 2023 FRENCH 1080p WEB H265-FW", "PAW Patrol: The Movie", 2021),
@@ -123,6 +129,18 @@ def test_rule_keeps_re_release_editions(name, title, year):
 )
 def test_rule_flags_sequels(name, title, year):
     assert _other(name, title=title, year=year) is True
+
+
+def test_rule_dual_title_needs_one_matching_part():
+    assert _other("Brat / Brother (2015) BDRip 1080p", title="Brother", year=1997) is False
+    # joined with a dash it stays one title: "Logan" is not "The Wolverine"
+    assert _other("Logan - The Wolverine (2017) 2160p H265", title="The Wolverine", year=2013) is True
+
+
+def test_rule_3d_is_read_as_an_edition():
+    # "Jurassic Park 3D" (2013) is the 1993 film; the price is that a sequel
+    # named "<title> 3D" is kept too
+    assert _other("Step Up 3D (2010) UpScaled 2160p H265", title="Step Up", year=2006) is False
 
 
 def test_rule_keeps_year_plus_one():
