@@ -201,6 +201,60 @@ def test_no_candidates_no_lookup(monkeypatch):
     assert cat.calls == []
 
 
+# ---- which same-name films count -----------------------------------------
+
+
+def listing(title, size, own_id, own_year, own_rank, others):
+    """A catalog result of `size` entries in search order: the requested film at
+    own_rank (0: not listed), same-name films at others {rank: year}, unrelated
+    films everywhere else."""
+    movies = []
+    for rank in range(1, size + 1):
+        if rank == own_rank:
+            movies.append((own_id, title, own_year))
+        elif rank in others:
+            movies.append((f"tt8{rank:06d}", title, others[rank]))
+        else:
+            movies.append((f"tt9{rank:06d}", f"Unrelated {rank}", 1950))
+    return movies
+
+
+# positions as measured on Cinemeta
+@pytest.mark.parametrize(
+    "title,own_id,own_year,own_rank,others,rejected",
+    [
+        ("Titanic", "tt0120338", 1997, 1, {5: 2023, 14: 2012, 15: 2018}, set()),
+        ("Alien", "tt0078748", 1979, 1, {15: 2024}, set()),
+        ("The Little Mermaid", LM, 1989, 2, {1: 2023, 3: 2018, 4: 2024}, {2023, 2018}),
+        ("Dumbo", "tt0033563", 1941, 1, {2: 2019}, {2019}),
+        ("Silent Night", "tt11628854", 2021, 2, {1: 2023}, {2023}),
+        ("Inside", "tt0856288", 2007, 5, {4: 2023, 9: 2012, 10: 2024}, {2023}),
+        ("Beauty and the Beast", "tt0101414", 1991, 1, {2: 2017, 3: 2014, 6: 2010}, {2017, 2014}),
+        # requested film not in the results: only the first three count
+        ("Dumbo", "tt0033563", 1941, 0, {3: 2019, 4: 2022}, {2019}),
+    ],
+    ids=["titanic", "alien", "mermaid", "dumbo", "silent-night", "inside", "beauty", "own-unlisted"],
+)
+def test_only_well_known_films_count(monkeypatch, title, own_id, own_year, own_rank, others, rejected):
+    size = max([own_rank, *others])
+    use(monkeypatch, Catalog(listing(title, size, own_id, own_year, own_rank, others)))
+    name = title.replace(" ", ".")
+    names = {y: f"{name}.{y}.1080p.WEB-DL.DDP5.1.H.264-GRP" for y in others.values()}
+    out = titles(run(gate(title, own_year, own_id).filter(items(*names.values()))))
+    assert out == [n for y, n in names.items() if y not in rejected]
+
+
+def test_an_entry_without_a_year_still_takes_a_rank(monkeypatch):
+    movies = [(f"tt700000{i}", TITLE, None) for i in range(3)]
+    use(monkeypatch, Catalog(movies + [(REMAKE, TITLE, 2023)]))
+    assert titles(run(gate().filter(items(R2023)))) == [R2023]
+
+
+def test_year_of_the_requested_film_is_never_a_remake_year(monkeypatch):
+    use(monkeypatch, Catalog([(REMAKE, TITLE, 2023), (LM, TITLE, 2023), ("tt5493944", TITLE, 2019)]))
+    assert titles(run(gate().filter(items(R2023, R2019)))) == [R2023]
+
+
 # ---- one lookup, and the cache -------------------------------------------
 
 
@@ -260,10 +314,8 @@ def test_failed_lookup_keeps_everything_and_is_not_cached(monkeypatch, catalog):
     assert len(cat.calls) == 1
     assert not identity._cache
     # ... the next request does not wait on a catalog that just failed ...
-    t1 = time.monotonic()
     assert titles(run(gate(lookup_timeout=0.05).filter(items(R2023)))) == [R2023]
     assert len(cat.calls) == 1
-    assert time.monotonic() - t1 < 0.04
     # ... and asks again once the back-off is over
     monkeypatch.setattr(identity, "_remake_down_until", 0.0)
     run(gate(lookup_timeout=0.05).filter(items(R2023)))
@@ -286,6 +338,21 @@ def test_gate_crash_keeps_everything(monkeypatch):
 
 def test_budget_is_three_seconds():
     assert gate().lookup_timeout == identity.REMAKE_TIMEOUT == 3.0
+
+
+def test_empty_answer_is_not_cached_and_starts_no_backoff(monkeypatch):
+    cat = use(monkeypatch, Catalog([]))
+    g = gate()
+    assert titles(run(g.filter(items(R2023)))) == [R2023]
+    # one search per request all the same
+    assert titles(run(g.filter(items(R2023)))) == [R2023]
+    assert len(cat.calls) == 1
+    assert not identity._cache
+    assert identity._remake_down_until == 0.0
+    # the next request asks again and can use the answer
+    cat.movies = LITTLE_MERMAIDS
+    assert run(gate().filter(items(R2023))) == []
+    assert len(cat.calls) == 2
 
 
 # ---- the HTTP layer -------------------------------------------------------
@@ -346,6 +413,10 @@ def test_movie_search_response_is_parsed(monkeypatch):
     assert run(identity._fetch_cinemeta_movies(TITLE)) == [
         (REMAKE, TITLE, 2023),
         ("tt0000002", TITLE, 2019),
+        ("tt0000003", TITLE, None),
+        ("tt0000004", TITLE, None),
+        ("tt0000005", TITLE, None),
+        ("tt0000006", TITLE, None),
     ]
     assert urls == [
         "https://v3-cinemeta.strem.io/catalog/movie/top/"
