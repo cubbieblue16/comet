@@ -47,6 +47,10 @@ BUDGET = 4.0
 MAX_TITLE_LEN = 120
 # The remake gate makes one search per request; this is all it can add to one.
 REMAKE_TIMEOUT = 3.0
+# After a failed movie search no request tries again for this long, so a
+# catalog outage costs one request the timeout, not every request.
+REMAKE_FAILURE_BACKOFF = 60.0
+_remake_down_until = 0.0
 # File names have their own meter: the worst case a request can wait on the
 # file gate is FILE_BUDGET seconds (the torrent gate's 4 s is unchanged).
 FILE_MAX_LOOKUPS = 20
@@ -79,7 +83,9 @@ _cache: "OrderedDict[str, tuple[float, tuple]]" = OrderedDict()
 
 def reset_state():
     """Clear the process-wide caches (tests)."""
+    global _remake_down_until
     _cache.clear()
+    _remake_down_until = 0.0
 
 
 def _no_article(key: str) -> str:
@@ -530,10 +536,15 @@ class RemakeGate:
         return year
 
     async def _search(self):
+        global _remake_down_until
         async with self._lock:
             if self._movies is None:
                 key = f"movie:{self.title.casefold()}"
                 entry = _cache_get(key)
+                if entry is None and time.time() < _remake_down_until:
+                    # the catalog failed a moment ago: keep, do not wait again
+                    self._movies = ()
+                    return self._movies
                 if entry is None:
                     try:
                         movies = tuple(
@@ -548,6 +559,7 @@ class RemakeGate:
                             f"Remake gate: catalog lookup failed for {self.title} "
                             f"({self.media_id}), keeping torrents (fail open): {exc!r}"
                         )
+                        _remake_down_until = time.time() + REMAKE_FAILURE_BACKOFF
                         self._movies = ()
                         return self._movies
                     # a shared name is kept the long TTL, a unique one the short

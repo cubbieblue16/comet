@@ -252,9 +252,24 @@ def test_failed_lookup_keeps_everything_and_is_not_cached(monkeypatch, catalog):
     assert time.monotonic() - t0 < 1.0
     assert len(cat.calls) == 1
     assert not identity._cache
-    # ... but the next request asks again
+    # ... the next request does not wait on a catalog that just failed ...
+    t1 = time.monotonic()
+    assert titles(run(gate(lookup_timeout=0.05).filter(items(R2023)))) == [R2023]
+    assert len(cat.calls) == 1
+    assert time.monotonic() - t1 < 0.04
+    # ... and asks again once the back-off is over
+    monkeypatch.setattr(identity, "_remake_down_until", 0.0)
     run(gate(lookup_timeout=0.05).filter(items(R2023)))
     assert len(cat.calls) == 2
+
+
+def test_backoff_does_not_block_a_cached_answer(monkeypatch):
+    cat = use(monkeypatch, Catalog())
+    assert titles(run(gate().filter(items(R2023, R1989)))) == [R1989]
+    monkeypatch.setattr(identity, "_remake_down_until", time.time() + 60)
+    # a title already in the cache is still judged during an outage
+    assert titles(run(gate().filter(items(R2023, R1989)))) == [R1989]
+    assert len(cat.calls) == 1
 
 
 def test_gate_crash_keeps_everything(monkeypatch):
