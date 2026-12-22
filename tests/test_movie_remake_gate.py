@@ -100,6 +100,19 @@ def test_remake_dropped_own_and_unlisted_years_kept(monkeypatch):
     assert cat.calls == [TITLE]
 
 
+def test_marked_reissue_kept_without_lookup(monkeypatch):
+    # another "Beauty and the Beast" came out in 2010; the Diamond Edition of
+    # that year is still the 1991 film
+    bb = "tt0101414"
+    cat = use(monkeypatch, Catalog([(bb, "Beauty and the Beast", 1991), ("tt1410051", "Beauty and the Beast", 2010)]))
+    reissue = "Beauty.and.the.Beast.2010.Diamond.Edition.1080p.BluRay.x264-GRP"
+    other = "Beauty.and.the.Beast.2010.1080p.BluRay.x264-GRP"
+    g = gate("Beauty and the Beast", 1991, bb)
+    assert titles(run(g.filter(items(reissue)))) == [reissue]
+    assert cat.calls == []
+    assert titles(run(g.filter(items(reissue, other)))) == [reissue]
+
+
 def test_same_film_with_later_year_kept(monkeypatch):
     # the catalog has only the requested film: its "2024" releases stay
     cat = use(monkeypatch, Catalog([(BEAVERS, "Hundreds of Beavers", 2022)]))

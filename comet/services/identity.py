@@ -25,7 +25,8 @@ import aiohttp
 from comet.core.logger import logger
 from comet.core.models import settings
 from comet.services.filtering import (_YEAR_TOKEN, _log_exclusion, _title_key,
-                                      movie_title_keys, names_own_year, scrub)
+                                      has_reissue_marker, movie_title_keys,
+                                      names_own_year, scrub)
 from comet.utils.http_client import http_client_manager
 
 _CINEMETA_SEARCH_URL = "https://v3-cinemeta.strem.io/catalog/series/top/search={query}.json"
@@ -474,8 +475,8 @@ class RemakeGate:
     The later-year gate (filtering.py) keeps a later year under the same title,
     because it can be the same film (festival year against release year). Only
     a catalog tells the two apart: a release is rejected when its year is later
-    than the movie's year + 1, its name does not carry the movie's own year,
-    and another movie (different IMDb id) of the same name came out in exactly
+    than the movie's year + 1, its name does not carry the movie's own year
+    or a re-issue word, and another movie (different IMDb id) of the same name came out in exactly
     the release's year. One catalog search per request at most, made only when
     a release gets that far."""
 
@@ -521,6 +522,10 @@ class RemakeGate:
         if not year or year <= self.year + 1:
             return None
         if names_own_year(item.get("title"), self.year):
+            return None
+        # a marked re-issue ("2010 Diamond Edition") is the older film even
+        # when another film of the same name came out that year
+        if has_reissue_marker(item.get("title")):
             return None
         return year
 

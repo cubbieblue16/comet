@@ -134,6 +134,20 @@ def movie_title_keys(title: str, aliases: dict) -> frozenset:
     return frozenset(keys)
 
 
+# Words in a release name that mark a re-issue of an older film, never a new
+# one ("Beauty.and.the.Beast.2010.Diamond.Edition" is the 1991 film).
+_REISSUE_WORDS = frozenset({
+    "diamond", "platinum", "signature", "anniversary", "restored",
+    "restoration", "remastered", "remaster", "criterion", "collectors",
+    "redux", "despecialized", "rerelease", "encore", "roadshow",
+})
+
+
+def has_reissue_marker(torrent_title: str) -> bool:
+    """True when a release name says it is a re-issue of an older film."""
+    return not _REISSUE_WORDS.isdisjoint(scrub(torrent_title or "").split())
+
+
 def names_own_year(torrent_title: str, year: int) -> bool:
     """True when a release name carries the movie's year, or one next to it."""
     own_years = {str(year - 1), str(year), str(year + 1)}
