@@ -134,6 +134,12 @@ def movie_title_keys(title: str, aliases: dict) -> frozenset:
     return frozenset(keys)
 
 
+def names_own_year(torrent_title: str, year: int) -> bool:
+    """True when a release name carries the movie's year, or one next to it."""
+    own_years = {str(year - 1), str(year), str(year + 1)}
+    return bool(own_years.intersection(_YEAR_TOKEN.findall(torrent_title or "")))
+
+
 def is_later_year_other_title(
     media_type: str,
     year: int,
@@ -181,10 +187,7 @@ def is_later_year_other_title(
             # read as the release year
             if str(parsed_year) in own_words:
                 return False
-    own_years = {str(year - 1), str(year), str(year + 1)}
-    if own_years.intersection(_YEAR_TOKEN.findall(torrent_title or "")):
-        return False
-    return True
+    return not names_own_year(torrent_title, year)
 
 
 class _ParseCacheShard:

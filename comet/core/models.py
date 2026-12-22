@@ -231,6 +231,10 @@ class AppSettings(BaseSettings):
     # films ("Cinderella 2015" for "A Cinderella Story" 2004). Applies to new
     # results and to stored rows at read time. False restores the old results.
     MOVIE_LATER_YEAR_GATE: Optional[bool] = True
+    # Movies only: also reject a later-year release when the catalog lists
+    # another movie of the same name from exactly that year ("The Little
+    # Mermaid 2023" for the 1989 film). One lookup at most, fails open.
+    MOVIE_REMAKE_GATE: Optional[bool] = True
     AUTO_SCRAPE_DEBRID_ACCOUNT: Optional[bool] = False
     ENABLE_TMDB_IDS: Optional[bool] = True
     # JSON mapping of TMDB IDs to IMDB IDs, used when TMDB itself has no

@@ -14,7 +14,7 @@ from comet.services.filtering import (filter_worker,
                                       is_later_year_other_title,
                                       movie_title_keys)
 from comet.services import identity as identity_module
-from comet.services.identity import IdentityGate
+from comet.services.identity import IdentityGate, RemakeGate
 from comet.services.ranking import rank_worker
 from comet.services.torrent_manager import torrent_update_queue
 from comet.utils.media_ids import normalize_cache_media_ids
@@ -74,6 +74,9 @@ class TorrentManager:
         )
         # the debrid layer reaches this request's gate through the context
         identity_module.current_gate.set(self.identity_gate)
+        self.remake_gate = RemakeGate(
+            title, aliases, year, year_end, media_only_id, media_type
+        )
 
         self.seen_hashes = set()
         self.torrents = {}
@@ -87,6 +90,14 @@ class TorrentManager:
             return await self.identity_gate.filter(torrents)
         except Exception as exc:
             logger.warning(f"Identity gate error, keeping all torrents: {exc!r}")
+            return torrents
+
+    async def _remake_filter(self, torrents: list) -> list:
+        """Drop releases of a later movie with the same title (fail open)."""
+        try:
+            return await self.remake_gate.filter(torrents)
+        except Exception as exc:
+            logger.warning(f"Remake gate error, keeping all torrents: {exc!r}")
             return torrents
 
     def _matches_requested_scope(
@@ -302,8 +313,10 @@ class TorrentManager:
                 "parsed": parsed_data,
             }
 
-        # Rows stored before the gate existed may belong to another series.
-        kept = {id(t) for t in await self._identity_filter(list(loaded.values()))}
+        # Rows stored before the gates existed may belong to another series or
+        # to a remake of the movie.
+        candidates = await self._remake_filter(list(loaded.values()))
+        kept = {id(t) for t in await self._identity_filter(candidates)}
         for info_hash, torrent in loaded.items():
             if id(torrent) in kept:
                 self.torrents[info_hash] = torrent
@@ -396,8 +409,10 @@ class TorrentManager:
         ]
         results = await asyncio.gather(*tasks)
         passed = [torrent for result in results for torrent in result]
-        # Drop releases positively identified as another series before they
-        # are cached or served. Fails open (see comet/services/identity.py).
+        # Drop releases positively identified as another series (or a movie
+        # remake) before they are cached or served. Fails open (see
+        # comet/services/identity.py).
+        passed = await self._remake_filter(passed)
         self.ready_to_cache.extend(await self._identity_filter(passed))
 
     async def rank_torrents(

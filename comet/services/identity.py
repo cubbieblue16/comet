@@ -1,4 +1,4 @@
-"""Wrong-show identity gate.
+"""Wrong-show identity gate, and the same-title movie remake gate.
 
 The title filter is deliberately loose (a release titled ``Ted Lasso`` passes
 for the series ``Ted``).  This gate rejects a release only when its parsed
@@ -7,6 +7,10 @@ returns a series whose scrubbed name EQUALS the scrubbed parsed title and
 whose IMDb id differs from the requested one.  Anything that cannot be
 identified (no exact hit, lookup failure, timeout, budget spent, gate off)
 is kept exactly as before: the gate fails open everywhere.
+
+The remake gate (movies) rejects a later-year release only when the catalog
+lists another movie of the same name from exactly that year.  It fails open
+the same way.
 """
 
 import asyncio
@@ -20,10 +24,12 @@ import aiohttp
 
 from comet.core.logger import logger
 from comet.core.models import settings
-from comet.services.filtering import _log_exclusion, scrub
+from comet.services.filtering import (_YEAR_TOKEN, _log_exclusion, _title_key,
+                                      movie_title_keys, names_own_year, scrub)
 from comet.utils.http_client import http_client_manager
 
 _CINEMETA_SEARCH_URL = "https://v3-cinemeta.strem.io/catalog/series/top/search={query}.json"
+_CINEMETA_MOVIE_SEARCH_URL = "https://v3-cinemeta.strem.io/catalog/movie/top/search={query}.json"
 _IMDB_ID = re.compile(r"tt\d+")
 _ARTICLE = re.compile(r"^(?:the|a|an) ")
 # first season/episode/year marker in a release name; the text before it is the
@@ -38,6 +44,8 @@ CONCURRENCY = 8
 LOOKUP_TIMEOUT = 2.5
 BUDGET = 4.0
 MAX_TITLE_LEN = 120
+# The remake gate makes one search per request; this is all it can add to one.
+REMAKE_TIMEOUT = 3.0
 # File names have their own meter: the worst case a request can wait on the
 # file gate is FILE_BUDGET seconds (the torrent gate's 4 s is unchanged).
 FILE_MAX_LOOKUPS = 20
@@ -138,12 +146,14 @@ def _cache_put(key: str, entry: tuple):
         _cache.popitem(last=False)
 
 
-async def _fetch_cinemeta(title: str) -> list[tuple[str, str]]:
-    """Cinemeta series search -> [(imdb_id, name)]. Raises on any failure."""
-    url = _CINEMETA_SEARCH_URL.format(query=quote(title, safe=""))
+async def _search_cinemeta(
+    url_template: str, title: str, timeout: float
+) -> list[tuple[str, str, dict]]:
+    """Cinemeta search -> [(imdb_id, name, meta)]. Raises on any failure."""
+    url = url_template.format(query=quote(title, safe=""))
     session = await http_client_manager.get_session()
     async with session.get(
-        url, timeout=aiohttp.ClientTimeout(total=LOOKUP_TIMEOUT)
+        url, timeout=aiohttp.ClientTimeout(total=timeout)
     ) as response:
         if response.status != 200:
             raise RuntimeError(f"HTTP {response.status}")
@@ -162,8 +172,28 @@ async def _fetch_cinemeta(title: str) -> list[tuple[str, str]]:
             and isinstance(name, str)
             and _IMDB_ID.fullmatch(imdb_id)
         ):
-            hits.append((imdb_id, name))
+            hits.append((imdb_id, name, meta))
     return hits
+
+
+async def _fetch_cinemeta(title: str) -> list[tuple[str, str]]:
+    """Cinemeta series search -> [(imdb_id, name)]. Raises on any failure."""
+    hits = await _search_cinemeta(_CINEMETA_SEARCH_URL, title, LOOKUP_TIMEOUT)
+    return [(imdb_id, name) for imdb_id, name, _ in hits]
+
+
+async def _fetch_cinemeta_movies(title: str) -> list[tuple[str, str, int]]:
+    """Cinemeta movie search -> [(imdb_id, name, year)]; entries without a
+    release year are left out. Raises on any failure."""
+    movies = []
+    for imdb_id, name, meta in await _search_cinemeta(
+        _CINEMETA_MOVIE_SEARCH_URL, title, REMAKE_TIMEOUT
+    ):
+        info = meta.get("releaseInfo")
+        year = _YEAR_TOKEN.search(info) if isinstance(info, str) else None
+        if year:
+            movies.append((imdb_id, name, int(year.group())))
+    return movies
 
 
 class IdentityGate:
@@ -434,6 +464,138 @@ class IdentityGate:
             f"{'files' if files else 'torrents'} of other "
             f"shows for {self.title} ({self.media_id}): {summary}",
         )
+        return kept
+
+
+class RemakeGate:
+    """Per-request gate for same-title remakes ("The Little Mermaid 2023"
+    offered for the 1989 film).
+
+    The later-year gate (filtering.py) keeps a later year under the same title,
+    because it can be the same film (festival year against release year). Only
+    a catalog tells the two apart: a release is rejected when its year is later
+    than the movie's year + 1, its name does not carry the movie's own year,
+    and another movie (different IMDb id) of the same name came out in exactly
+    the release's year. One catalog search per request at most, made only when
+    a release gets that far."""
+
+    def __init__(
+        self,
+        title: str,
+        aliases,
+        year: int,
+        year_end: int,
+        media_id,
+        media_type: str,
+        *,
+        lookup_timeout: float = REMAKE_TIMEOUT,
+    ):
+        self.title = title
+        self.aliases = aliases
+        self.year = year
+        self.year_end = year_end
+        self.media_id = media_id
+        self.media_type = media_type
+        self.lookup_timeout = lookup_timeout
+        # None until looked up; () after a failed lookup, so it is not retried
+        # within this request
+        self._movies = None
+        self._lock = asyncio.Lock()
+
+    @property
+    def enabled(self) -> bool:
+        return bool(
+            settings.MOVIE_REMAKE_GATE
+            and self.media_type == "movie"
+            and self.title
+            and self.year
+            and not self.year_end
+            and isinstance(self.media_id, str)
+            and _IMDB_ID.fullmatch(self.media_id)
+        )
+
+    def _later_year(self, item) -> int | None:
+        """The release's year when only the catalog can say whether it is this
+        movie, else None (kept)."""
+        year = getattr(item.get("parsed"), "year", None)
+        if not year or year <= self.year + 1:
+            return None
+        if names_own_year(item.get("title"), self.year):
+            return None
+        return year
+
+    async def _search(self):
+        async with self._lock:
+            if self._movies is None:
+                key = f"movie:{self.title.casefold()}"
+                entry = _cache_get(key)
+                if entry is None:
+                    try:
+                        movies = tuple(
+                            await asyncio.wait_for(
+                                _fetch_cinemeta_movies(self.title),
+                                timeout=self.lookup_timeout,
+                            )
+                        )
+                    except Exception as exc:
+                        # never cached across requests and never rejects
+                        logger.warning(
+                            f"Remake gate: catalog lookup failed for {self.title} "
+                            f"({self.media_id}), keeping torrents (fail open): {exc!r}"
+                        )
+                        self._movies = ()
+                        return self._movies
+                    # a shared name is kept the long TTL, a unique one the short
+                    name = _title_key(self.title)
+                    shared = sum(_title_key(n) == name for _, n, _ in movies) > 1
+                    entry = (shared, movies)
+                    _cache_put(key, entry)
+                self._movies = entry[1]
+            return self._movies
+
+    async def filter(self, items):
+        items = list(items)
+        if not items or not self.enabled:
+            return items
+        try:
+            return await self._filter(items)
+        except Exception as exc:
+            logger.warning(f"Remake gate failed open: {exc!r}")
+            return items
+
+    async def _filter(self, items):
+        years = [self._later_year(item) for item in items]
+        if not any(years):
+            return items
+        movies = await self._search()
+        keys = movie_title_keys(self.title, self.aliases)
+        remakes = {}
+        for imdb_id, name, year in movies:
+            if imdb_id != self.media_id and _title_key(name) in keys:
+                # catalog order is popularity: log the first one of a year
+                remakes.setdefault(year, imdb_id)
+
+        kept = []
+        counts = Counter()
+        for item, year in zip(items, years):
+            other = remakes.get(year)
+            if other is None:
+                kept.append(item)
+                continue
+            counts[(year, other)] += 1
+            _log_rejection(
+                f"🎬 Rejected (Remake) | {item.get('title')} | Year: {year} | "
+                f"Is: {other} ({year}) | Expected: {self.title} ({self.media_id})"
+            )
+        if counts:
+            summary = ", ".join(
+                f"{year} -> {other} x{n}" for (year, other), n in counts.most_common(5)
+            )
+            logger.log(
+                "FILTER",
+                f"🎬 Remake gate: rejected {sum(counts.values())} torrents of other "
+                f"movies for {self.title} ({self.media_id}): {summary}",
+            )
         return kept
 
 

@@ -18,6 +18,7 @@ import pytest
 from RTN import parse
 
 from comet.core.models import settings
+from comet.services import identity
 from comet.services.filtering import (filter_worker,
                                       is_later_year_other_title,
                                       movie_title_keys)
@@ -49,6 +50,18 @@ OTHER_FILMS = [
 
 def run(coro):
     return asyncio.run(coro)
+
+
+@pytest.fixture(autouse=True)
+def _no_catalog(monkeypatch):
+    # stored movie rows also pass the remake gate: a catalog that knows nothing
+    async def empty(title):
+        return []
+
+    identity.reset_state()
+    monkeypatch.setattr(identity, "_fetch_cinemeta_movies", empty)
+    yield
+    identity.reset_state()
 
 
 def _filter(names, title=TITLE, year=YEAR, media_type="movie", aliases=None):
