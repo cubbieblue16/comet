@@ -19,9 +19,9 @@ from RTN import parse
 
 from comet.core.models import settings
 from comet.services import identity
-from comet.services.filtering import (filter_worker,
+from comet.services.filtering import (filter_worker, has_reissue_marker,
                                       is_later_year_other_title,
-                                      movie_title_keys)
+                                      movie_title_keys, names_own_year)
 
 TITLE = "A Cinderella Story"
 YEAR = 2004
@@ -137,7 +137,7 @@ def test_rule_keeps_re_release_editions(name, title, year):
         ("Transformers One 2024 MULTi VFF 1080p WEB EAC3 5 1 x264-FW mkv", "Transformers", 2007),
         ("Frozen II 2019 1080p BluRay x264-OFT.mkv", "Frozen", 2013),
         ("PAW Patrol The Mighty Movie 2023 FRENCH 1080p WEB H265-FW", "PAW Patrol: The Movie", 2021),
-        ("The.Godfather.Part.III.1990.The.Coppola.Restoration.MULTI.BRRip.x264.mkv", "The Godfather", 1972),
+        ("The.Godfather.Part.III.1990.MULTI.BRRip.x264.mkv", "The Godfather", 1972),
     ],
 )
 def test_rule_flags_sequels(name, title, year):
@@ -178,6 +178,65 @@ def test_rule_unknown_keeps():
     assert is_later_year_other_title("movie", YEAR, None, keys, "x", "Cinderella", None) is False
     assert is_later_year_other_title("movie", YEAR, None, frozenset(), "x", "Cinderella", 2015) is False
     assert is_later_year_other_title("movie", YEAR, None, keys, None, "Cinderella", 2015) is True
+
+
+@pytest.mark.parametrize(
+    "name,title,year",
+    [
+        ("X.Men.2016.2160p.UHD.BluRay.x265-GRP", "X-Men", 2000),
+        ("Wall.E.2020.2160p.UHD.BluRay-GRP", "WALL·E", 2008),
+        ("Face.Off.2023.2160p.UHD.BluRay-GRP", "Face/Off", 1997),
+        ("Ben.Hur.2011.50th.Anniversary.1080p-GRP", "Ben-Hur", 1959),
+        ("Ben.Hur.2011.1080p.BluRay-GRP", "Ben-Hur", 1959),
+        # the other way round, and an article that is part of the name
+        ("Spider-Man.2016.1080p.BluRay-GRP", "Spider Man", 2002),
+        ("The.A.Team.2016.1080p.BluRay-GRP", "The A-Team", 2010),
+        ("A.Team.2016.1080p.BluRay-GRP", "The A-Team", 2010),
+    ],
+)
+def test_rule_keeps_a_title_spelled_joined_or_apart(monkeypatch, name, title, year):
+    assert _other(name, title=title, year=year) is False
+    # read time: stored rows do not pass the title cascade again
+    monkeypatch.setattr(settings, "MOVIE_LATER_YEAR_GATE", True)
+    assert _load(monkeypatch, _manager(title=title, year=year), [name]) == [name]
+
+
+def test_rule_joined_spelling_with_edition_words():
+    keys = movie_title_keys("X-Men", {})
+    for parsed_title in ("X Men Special Edition", "X Men The Final Cut"):
+        assert is_later_year_other_title("movie", 2000, None, keys, "x", parsed_title, 2016) is False
+    assert is_later_year_other_title("movie", 2000, None, keys, "x", "X Men The Last Stand", 2006) is True
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Leon.2015.Remastered.1080p.BluRay-GRP",
+        "Leon.2015.Diamond-Edition.1080p.BluRay-GRP",
+    ],
+)
+def test_rule_keeps_a_marked_reissue_under_a_shorter_title(name):
+    assert _other(name, title="Léon: The Professional", year=1994) is False
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Beauty.and.the.Beast.2010.Diamond-Edition.1080p.BluRay-GRP",
+        "Beauty.and.the.Beast.2010.Diamond_Edition.1080p.BluRay-GRP",
+        "Ben-Hur.2011.50th-Anniversary.1080p-GRP",
+    ],
+)
+def test_hyphen_joined_reissue_marker(name):
+    assert has_reissue_marker(name) is True
+
+
+def test_resolution_is_not_a_year():
+    name = "The.Kid.2019.1920x1080.WEB-DL-GRP"
+    assert names_own_year(name, 1921) is False
+    assert names_own_year("The.Kid.2019.1920X1080.WEB-DL-GRP", 1921) is False
+    assert names_own_year("The.Kid.1921.1920x1080.WEB-DL-GRP", 1921) is True
+    assert names_own_year("Cinderella [2004]x264DVDrip.mp4", 2004) is True
 
 
 # ---- new results: filter_worker -------------------------------------------

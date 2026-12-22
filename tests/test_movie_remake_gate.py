@@ -162,6 +162,13 @@ def test_alias_and_article_order_count_as_the_same_name(monkeypatch):
     assert run(g.filter(items(R2023))) == []
 
 
+def test_joined_spelling_counts_as_the_same_name(monkeypatch):
+    fo, other = "tt0119094", "tt2000001"
+    use(monkeypatch, Catalog([(fo, "Face/Off", 1997), (other, "Face Off", 2023)]))
+    name = "Face.Off.2023.1080p.WEB-DL-GRP"
+    assert run(gate("Face/Off", 1997, fo).filter(items(name))) == []
+
+
 @pytest.mark.parametrize(
     "kw",
     [

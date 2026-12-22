@@ -24,9 +24,9 @@ import aiohttp
 
 from comet.core.logger import logger
 from comet.core.models import settings
-from comet.services.filtering import (_YEAR_TOKEN, _log_exclusion, _title_key,
+from comet.services.filtering import (_YEAR_TOKEN, _log_exclusion,
                                       has_reissue_marker, movie_title_keys,
-                                      names_own_year, scrub)
+                                      names_own_year, same_movie_title, scrub)
 from comet.utils.http_client import http_client_manager
 
 _CINEMETA_SEARCH_URL = "https://v3-cinemeta.strem.io/catalog/series/top/search={query}.json"
@@ -563,8 +563,8 @@ class RemakeGate:
                         self._movies = ()
                         return self._movies
                     # a shared name is kept the long TTL, a unique one the short
-                    name = _title_key(self.title)
-                    shared = sum(_title_key(n) == name for _, n, _ in movies) > 1
+                    name = movie_title_keys(self.title, {})
+                    shared = sum(same_movie_title(n, name) for _, n, _ in movies) > 1
                     entry = (shared, movies)
                     _cache_put(key, entry)
                 self._movies = entry[1]
@@ -588,7 +588,7 @@ class RemakeGate:
         keys = movie_title_keys(self.title, self.aliases)
         remakes = {}
         for imdb_id, name, year in movies:
-            if imdb_id != self.media_id and _title_key(name) in keys:
+            if imdb_id != self.media_id and same_movie_title(name, keys):
                 # catalog order is popularity: log the first one of a year
                 remakes.setdefault(year, imdb_id)
 

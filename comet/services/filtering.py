@@ -95,7 +95,8 @@ def scrub(t: str):
 
 
 _ARTICLES = frozenset({"the", "a", "an"})
-_YEAR_TOKEN = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+# not the width of a resolution ("1920x1080")
+_YEAR_TOKEN = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d|[xX]\d)")
 
 
 # Words a re-release adds to the title of the same film ("Blade Runner The
@@ -123,15 +124,36 @@ def _title_key(text: str) -> tuple:
     return tuple(sorted(w for w in scrub(text).split() if w not in _ARTICLES))
 
 
+def _joined_forms(words: list) -> set:
+    """A title's words as one word, so "X Men" (dotted release name) equals
+    "X-Men".  Also without the leading article and without any: "a" is a word
+    of its own in "A Team" and part of the name in "The A-Team"."""
+    forms = {"".join(words), "".join(w for w in words if w not in _ARTICLES)}
+    if words and words[0] in _ARTICLES:
+        forms.add("".join(words[1:]))
+    forms.discard("")
+    return forms
+
+
 def movie_title_keys(title: str, aliases: dict) -> frozenset:
-    """Keys of every name the requested movie goes by (title and aliases)."""
-    keys = {_title_key(title)} if title else set()
+    """Keys of every name the requested movie goes by (title and aliases): the
+    words of each, and each joined form as a one-word key."""
+    names = [title] if title else []
     for titles in (aliases or {}).values():
-        for alias in titles:
-            if alias:
-                keys.add(_title_key(alias))
+        names.extend(alias for alias in titles if alias)
+    keys = set()
+    for name in names:
+        keys.add(_title_key(name))
+        keys.update((form,) for form in _joined_forms(scrub(name).split()))
     keys.discard(())
     return frozenset(keys)
+
+
+def same_movie_title(text: str, title_keys: frozenset) -> bool:
+    """True when text is one of the movie's names (see movie_title_keys)."""
+    return _title_key(text) in title_keys or any(
+        (form,) in title_keys for form in _joined_forms(scrub(text).split())
+    )
 
 
 # Words in a release name that mark a re-issue of an older film, never a new
@@ -145,7 +167,9 @@ _REISSUE_WORDS = frozenset({
 
 def has_reissue_marker(torrent_title: str) -> bool:
     """True when a release name says it is a re-issue of an older film."""
-    return not _REISSUE_WORDS.isdisjoint(scrub(torrent_title or "").split())
+    # scrub() would join "Diamond-Edition" into one word
+    text = re.sub(r"[-_]", " ", torrent_title or "")
+    return not _REISSUE_WORDS.isdisjoint(scrub(text).split())
 
 
 def names_own_year(torrent_title: str, year: int) -> bool:
@@ -171,9 +195,10 @@ def is_later_year_other_title(
     "Cinderella 2015" and "Another Cinderella Story 2008" were served for
     "A Cinderella Story" (2004).  A release is rejected only when all hold:
     its year is later than the movie's year + 1, its parsed title is not one
-    of the movie's own names (edition words such as "Final Cut" aside), and
-    its name does not carry the movie's own year (a collection such as
-    "... 1991 1993 2019" still holds the movie).
+    of the movie's own names (edition words such as "Final Cut" aside), its
+    name has no re-issue word (the parser strips "Remastered" and the like from
+    the parsed title), and it does not carry the movie's own year (a collection
+    such as "... 1991 1993 2019" still holds the movie).
     Anything unknown keeps the release.
     """
     if media_type != "movie" or not year or year_end:
@@ -188,9 +213,13 @@ def is_later_year_other_title(
         parsed_key = _title_key(part)
         if not parsed_key:
             continue
-        if parsed_key in title_keys:
+        if same_movie_title(part, title_keys):
             return False
         parsed_words = set(parsed_key)
+        # the same with edition words around ("X Men Final Cut" for "X-Men")
+        core = [w for w in scrub(part).split() if not _is_edition_word(w)]
+        if any((form,) in title_keys for form in _joined_forms(core)):
+            return False
         for key in title_keys:
             own_words = set(key)
             if own_words <= parsed_words and all(
@@ -201,7 +230,9 @@ def is_later_year_other_title(
             # read as the release year
             if str(parsed_year) in own_words:
                 return False
-    return not names_own_year(torrent_title, year)
+    return not (
+        has_reissue_marker(torrent_title) or names_own_year(torrent_title, year)
+    )
 
 
 class _ParseCacheShard:
