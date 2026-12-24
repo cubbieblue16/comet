@@ -1,4 +1,5 @@
-"""Wrong-show identity gate, and the same-title movie remake gate.
+"""Wrong-show identity gate, the same-title movie remake gate, and the
+new-show year gate.
 
 The title filter is deliberately loose (a release titled ``Ted Lasso`` passes
 for the series ``Ted``).  This gate rejects a release only when its parsed
@@ -11,6 +12,10 @@ is kept exactly as before: the gate fails open everywhere.
 The remake gate (movies) rejects a later-year release only when the catalog
 lists another, well-known movie of the same name from exactly that year.  It
 fails open the same way.
+
+The new-show year gate only ever relaxes the "No Year for New Show" rule
+(filtering.py), and only when the catalog confirms the requested series is the
+one series of its name. Anything less leaves that rule in force.
 """
 
 import asyncio
@@ -18,6 +23,7 @@ import re
 import time
 from collections import Counter, OrderedDict
 from contextvars import ContextVar
+from datetime import date as _date
 from urllib.parse import quote
 
 import aiohttp
@@ -39,6 +45,9 @@ _HEAD_END = re.compile(
     r"(?<![a-z0-9])(?:s\d{1,2} ?e\d{1,3}|s\d{1,2}|\d{1,2}x\d{1,3}|season \d+|(?:19|20)\d{2})(?![a-z0-9])"
 )
 _COUNTRY = {"us"}  # the catalog default; UK/AU/... editions are other series
+# New-show year gate only: a catalog name with one of these after the title is
+# still "the same name".
+_NAME_QUALIFIER = re.compile(r" (?:us|usa|uk|au|ca|nz|\d{4})$")
 
 MAX_LOOKUPS = 30  # old fixed cap; the live default is settings.IDENTITY_GATE_MAX_LOOKUPS
 CONCURRENCY = 8
@@ -59,6 +68,10 @@ REMAKE_FAILURE_BACKOFF = 60.0
 # 2012 is 14th, "Alien" 2024 is 15th).
 REMAKE_MAX_RANK = 10
 _remake_down_until = 0.0
+# After a failed series search, the new-show year gate skips the search for this
+# long (the year stays required), so an outage does not slow every request.
+NEW_SHOW_FAILURE_BACKOFF = 60.0
+_new_show_down_until = 0.0
 # File names have their own meter: the worst case a request can wait on the
 # file gate is FILE_BUDGET seconds (the torrent gate's 4 s is unchanged).
 FILE_MAX_LOOKUPS = 20
@@ -91,9 +104,10 @@ _cache: "OrderedDict[str, tuple[float, tuple]]" = OrderedDict()
 
 def reset_state():
     """Clear the process-wide caches (tests)."""
-    global _remake_down_until
+    global _remake_down_until, _new_show_down_until
     _cache.clear()
     _remake_down_until = 0.0
+    _new_show_down_until = 0.0
 
 
 def _no_article(key: str) -> str:
@@ -104,6 +118,13 @@ def _canon(key: str) -> str:
     """Article-insensitive, with a trailing "usa" read as "us"."""
     key = _no_article(key)
     return key[:-1] if key.endswith(" usa") else key
+
+
+def _same_series_name(name: str, key: str) -> bool:
+    """True when a catalog name is the scrubbed title `key`, allowing one
+    trailing country code or year ("Scrubs (US)", "Scrubs (2001)")."""
+    other, key = _canon(scrub(name)), _canon(key)
+    return other == key or _NAME_QUALIFIER.sub("", other) == key
 
 
 def _release_head(title) -> list[str]:
@@ -641,6 +662,105 @@ class RemakeGate:
                 f"movies for {self.title} ({self.media_id}): {summary}",
             )
         return kept
+
+
+class NewShowYearGate:
+    """Per-request answer to "must a release of this new show carry a year?".
+
+    The rule exists to tell same-named series apart (Scrubs 2001 and 2026), so
+    it is lifted only when a series search lists the requested id under this
+    name and no other id under it. Everything else keeps the year required:
+    gate off, failed lookup, not an IMDb id, and an empty or incomplete answer
+    that does not list the requested show. A name followed by a country code or
+    a year counts as the same name. One catalog search per request at most, and
+    none for a while after a failed one."""
+
+    def __init__(
+        self,
+        title: str,
+        year: int,
+        year_end: int,
+        media_id,
+        media_type: str,
+        *,
+        lookup_timeout: float = LOOKUP_TIMEOUT,
+    ):
+        self.title = title
+        self.year = year
+        self.year_end = year_end
+        self.media_id = media_id
+        self.media_type = media_type
+        self.lookup_timeout = lookup_timeout
+        self._required: bool | None = None
+        self._lock = asyncio.Lock()
+
+    def _is_candidate(self) -> bool:
+        """True when the rule in filter_worker can fire and the catalog can
+        answer for the requested id."""
+        return bool(
+            settings.NEW_SHOW_YEAR_GATE_LOOKUP
+            and self.media_type == "series"
+            and self.year
+            and not self.year_end
+            and self.year >= _date.today().year - 1
+            and isinstance(self.media_id, str)
+            and _IMDB_ID.fullmatch(self.media_id)
+            and len(scrub(self.title or "").split()) == 1
+        )
+
+    async def required(self) -> bool:
+        try:
+            if not self._is_candidate():
+                return True
+            async with self._lock:
+                if self._required is None:
+                    self._required = await self._decide()
+                return self._required
+        except Exception as exc:
+            logger.warning(f"New show year gate failed, year stays required: {exc!r}")
+            return True
+
+    async def _decide(self) -> bool:
+        global _new_show_down_until
+        key = scrub(self.title)
+        # own namespace: scrubbed titles never contain ":"
+        cache_key = f"newshow:{key}"
+        entry = _cache_get(cache_key)
+        if entry is None and time.time() < _new_show_down_until:
+            return True
+        if entry is None:
+            try:
+                hits = await asyncio.wait_for(
+                    _fetch_cinemeta(self.title), timeout=self.lookup_timeout
+                )
+            except Exception as exc:
+                # never cached across requests
+                logger.warning(
+                    f"New show year gate: catalog lookup failed for {self.title} "
+                    f"({self.media_id}), year stays required: {exc!r}"
+                )
+                _new_show_down_until = time.time() + NEW_SHOW_FAILURE_BACKOFF
+                return True
+            ids = tuple(
+                dict.fromkeys(
+                    i for i, name in hits if _same_series_name(name, key)
+                )
+            )
+            # a shared name is kept the long TTL, a unique one the short
+            entry = (len(ids) > 1, ids)
+            # an answer that neither lists the requested show nor shows a
+            # shared name may be incomplete (catalog hiccup, show not indexed
+            # yet): ask again next time
+            if len(ids) > 1 or self.media_id in ids:
+                _cache_put(cache_key, entry)
+        required = entry[1] != (self.media_id,)
+        if not required:
+            logger.log(
+                "FILTER",
+                f"📅 New show year gate: no other series named {self.title}, "
+                f"keeping releases without a year ({self.media_id})",
+            )
+        return required
 
 
 async def clean_availability_files(files: list, episode_request: bool) -> list:

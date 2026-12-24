@@ -806,6 +806,7 @@ async def stream(
             remove_adult_content,
             target_air_date=target_air_date,
             reject_unknown_episode_files=strict_episode_matching,
+            require_new_show_year=await torrent_manager.new_show_year_gate.required(),
         )
         account_torrents = await torrent_manager.filter_account_torrents(
             account_torrents

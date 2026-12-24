@@ -235,6 +235,13 @@ class AppSettings(BaseSettings):
     # another movie of the same name from exactly that year ("The Little
     # Mermaid 2023" for the 1989 film). One lookup at most, fails open.
     MOVIE_REMAKE_GATE: Optional[bool] = True
+    # New single-word series only: stop requiring a year in the release name when
+    # a series search confirms the requested show is the only series of that
+    # name. Another series of the name ("Scrubs"), a failed, empty or incomplete
+    # search keeps the year required. A release without a year must then be
+    # titled exactly the show or an alias. One lookup at most. False always
+    # requires the year.
+    NEW_SHOW_YEAR_GATE_LOOKUP: Optional[bool] = True
     AUTO_SCRAPE_DEBRID_ACCOUNT: Optional[bool] = False
     ENABLE_TMDB_IDS: Optional[bool] = True
     # JSON mapping of TMDB IDs to IMDB IDs, used when TMDB itself has no

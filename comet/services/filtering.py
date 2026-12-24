@@ -369,8 +369,30 @@ def _do_parse_and_cache(
         inflight_event.set()
 
 
+def exact_title_keys(title: str, aliases) -> set:
+    """Scrubbed requested title and aliases, for has_exact_title."""
+    keys = {scrub(title)}
+    for titles in aliases.values():
+        keys.update(scrub(t) for t in titles)
+    keys.discard("")
+    return keys
+
+
+def has_exact_title(parsed_title, keys) -> bool:
+    """True when the release's parsed title IS one of the keys, not merely
+    contains it ("Finding Timberlake" is not "Timberlake")."""
+    return bool(parsed_title) and scrub(parsed_title) in keys
+
+
 def filter_worker(
-    torrents, title, year, year_end, media_type, aliases, remove_adult_content
+    torrents,
+    title,
+    year,
+    year_end,
+    media_type,
+    aliases,
+    remove_adult_content,
+    require_new_show_year=True,
 ):
     results = []
 
@@ -525,6 +547,11 @@ def filter_worker(
         # the alias match requiring the full title to appear in the
         # torrent, so this gate is skipped for them (otherwise real
         # torrents like "Daredevil.Born.Again.S02E04" get rejected).
+        # require_new_show_year is the request's answer from NewShowYearGate
+        # (identity.py): False only when the catalog lists the requested show as
+        # the one series of this name. A yearless release must then be titled
+        # exactly the show (or an alias): the loose matching above also passes
+        # other shows that only contain the word.
         if (
             year
             and not parsed.year
@@ -533,10 +560,16 @@ def filter_worker(
             and year >= _date.today().year - 1
             and len(title_scrubbed.split()) <= 1
         ):
-            _log_exclusion(
-                f"📅 Rejected (No Year for New Show) | {torrent_title} | Show Year: {year}"
-            )
-            continue
+            if require_new_show_year:
+                _log_exclusion(
+                    f"📅 Rejected (No Year for New Show) | {torrent_title} | Show Year: {year}"
+                )
+                continue
+            if not has_exact_title(parsed.parsed_title, tz_aliases):
+                _log_exclusion(
+                    f"📅 Rejected (No Year, Other Title) | {torrent_title} | Parsed: {parsed.parsed_title} | Expected: {title}"
+                )
+                continue
 
         # Hard gate: if the expected title has numeric tokens, require them
         # in the torrent title. Runs after the match cascade so it also rejects

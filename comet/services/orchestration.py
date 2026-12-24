@@ -10,11 +10,13 @@ from comet.core.models import CometSettingsModel, database, settings
 from comet.scrapers.manager import scraper_manager
 from comet.scrapers.models import ScrapeRequest
 from comet.services.debrid_cache import schedule_background_write
-from comet.services.filtering import (filter_worker,
+from comet.services.filtering import (exact_title_keys, filter_worker,
+                                      has_exact_title,
                                       is_later_year_other_title,
                                       movie_title_keys)
 from comet.services import identity as identity_module
-from comet.services.identity import IdentityGate, RemakeGate
+from comet.services.identity import (IdentityGate, NewShowYearGate,
+                                     RemakeGate)
 from comet.services.ranking import rank_worker
 from comet.services.torrent_manager import torrent_update_queue
 from comet.utils.media_ids import normalize_cache_media_ids
@@ -76,6 +78,9 @@ class TorrentManager:
         identity_module.current_gate.set(self.identity_gate)
         self.remake_gate = RemakeGate(
             title, aliases, year, year_end, media_only_id, media_type
+        )
+        self.new_show_year_gate = NewShowYearGate(
+            title, year, year_end, media_only_id, media_type
         )
 
         self.seen_hashes = set()
@@ -245,6 +250,11 @@ class TorrentManager:
             else frozenset()
         )
 
+        require_new_show_year = (
+            await self.new_show_year_gate.required() if rows else True
+        )
+        new_show_title_keys = exact_title_keys(self.title, self.aliases)
+
         loaded = {}
         for row in rows:
             parsed_data = ParsedData(**orjson.loads(row["parsed_json"]))
@@ -284,6 +294,13 @@ class TorrentManager:
                 and self.media_type == "series"
                 and self.year >= _date.today().year - 1
                 and len(self.title.split()) <= 1
+                # lifted requirement: only the exact title or an alias
+                and (
+                    require_new_show_year
+                    or not has_exact_title(
+                        parsed_data.parsed_title, new_show_title_keys
+                    )
+                )
             ):
                 continue
 
@@ -397,6 +414,7 @@ class TorrentManager:
         if not new_torrents:
             return
 
+        require_new_show_year = await self.new_show_year_gate.required()
         loop = asyncio.get_running_loop()
         chunk_size = 20
         tasks = [
@@ -410,6 +428,7 @@ class TorrentManager:
                 self.media_type,
                 self.aliases,
                 self.remove_adult_content,
+                require_new_show_year,
             )
             for i in range(0, len(new_torrents), chunk_size)
         ]
